@@ -129,9 +129,15 @@ def _read_ply(p, crs):
 
 def write_las(pc: PointCloud, path):
     import laspy
+    ok = np.isfinite(pc.xyz).all(1)
+    if not ok.all():
+        pc = pc.subset(ok) if hasattr(pc, "subset") else PointCloud(pc.xyz[ok], None if pc.rgb is None else pc.rgb[ok], crs=pc.crs, name=pc.name)
     hdr = laspy.LasHeader(point_format=3 if pc.rgb is not None else 1, version="1.4")
-    hdr.offsets = np.floor(pc.xyz.min(0))
-    hdr.scales = np.array([0.001, 0.001, 0.001])
+    lo = np.floor(pc.xyz.min(0)) if len(pc.xyz) else np.zeros(3)
+    rng = (pc.xyz.max(0) - lo) if len(pc.xyz) else np.ones(3)
+    hdr.offsets = lo
+    # 1 mm resolution unless the extent needs coarser steps to fit 32-bit integers
+    hdr.scales = np.maximum(0.001, np.ceil(rng / 2.0e9 * 1000) / 1000)
     if pc.crs:
         try:
             from pyproj import CRS

@@ -64,5 +64,16 @@ def stylesheet(name="Midnight Mine") -> str:
     QScrollBar:vertical {{ background: {t['bg']}; width: 11px; }} QScrollBar::handle:vertical {{ background: {t['border']}; border-radius: 5px; min-height: 30px; }}
     QScrollBar:horizontal {{ background: {t['bg']}; height: 11px; }} QScrollBar::handle:horizontal {{ background: {t['border']}; border-radius: 5px; min-width: 30px; }}
     QToolTip {{ background: {t['panel']}; color: {t['text']}; border: 1px solid {t['accent']}; padding: 4px; }}
+    #FileButton {{ background: {t['accent'] if not light else '#C2570C'}; color: {t['select_text'] if not light else '#FFFFFF'}; font-weight: 700;
+        border: none; border-top-left-radius: 6px; border-top-right-radius: 6px; padding: 6px 18px; margin: 0 6px 0 4px; }}
+    #FileButton:hover {{ background: {t['accent2']}; color: #04201D; }}
+    #FileButton::menu-indicator {{ image: none; width: 0; }}
+    QMenu#FileMenu {{ font-size: 10.5pt; padding: 6px; }} QMenu#FileMenu::item {{ padding: 7px 34px 7px 18px; }}
+    QMenu::separator {{ height: 1px; background: {t['border']}; margin: 5px 8px; }}
+    QTabWidget#Views::pane {{ border: none; }}
+    QTabWidget#Views > QTabBar::tab {{ background: {t['panel']}; color: {t['text']}; padding: 5px 16px; border: 1px solid {t['border']};
+        border-bottom: none; border-top-left-radius: 5px; border-top-right-radius: 5px; margin-right: 2px; }}
+    QTabWidget#Views > QTabBar::tab:selected {{ background: {t['bg']}; color: {t['accent']}; font-weight: 700; border-top: 3px solid {t['accent']}; }}
+    #View3DBar {{ background: {t['panel']}; border-bottom: 1px solid {t['border']}; }}
     QMenu {{ background: {t['panel']}; border: 1px solid {t['border']}; }} QMenu::item:selected {{ background: {t['select']}; color: {t['select_text']}; }}
     """

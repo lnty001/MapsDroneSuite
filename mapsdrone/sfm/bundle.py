@@ -210,16 +210,26 @@ def bundle_adjust(rvecs, tvecs, intr, cam_of_img, points, obs_img, obs_pt, obs_u
         W = (Jc.T @ Jp).tocsr()
         improved = False
         rel = 0.0
-        for _ in range(10):
-            Ud = U + lam * np.diag(np.maximum(np.diag(U), 1e-9))
+        dU = np.diag(np.maximum(np.diag(U), 1e-9))
+        dV = np.maximum(np.einsum("pii->pi", V), 1e-9)
+
+        def reduce(lv):
+            """Eliminate the points (Schur complement) with point damping lv."""
             Vd = V.copy()
-            dV = np.maximum(np.einsum("pii->pi", V), 1e-9)
-            Vd[:, [0, 1, 2], [0, 1, 2]] += lam * dV
+            Vd[:, [0, 1, 2], [0, 1, 2]] += lv * dV
             Vinv = np.linalg.inv(Vd)
             Vi = sp.block_diag(list(Vinv), format="csr") if P_ < 2000 else _blockdiag(Vinv)
             WVi = W @ Vi
-            Sm = Ud - (WVi @ W.T).toarray()
-            rhs = -(gc - WVi @ gp)
+            return Vinv, U - (WVi @ W.T).toarray(), -(gc - WVi @ gp)
+
+        # the reduced system is built once per iteration; extra damping trials only touch its diagonal
+        lv = lam
+        Vinv, S0, rhs = reduce(lv)
+        for trial in range(10):
+            if trial in (4, 7):          # stubborn step: re-eliminate the points with the larger damping
+                lv = lam
+                Vinv, S0, rhs = reduce(lv)
+            Sm = S0 + lam * dU
             try:
                 dc = cho_solve(cho_factor(Sm), rhs)
             except np.linalg.LinAlgError:
@@ -236,7 +246,7 @@ def bundle_adjust(rvecs, tvecs, intr, cam_of_img, points, obs_img, obs_pt, obs_u
                 improved = True
                 break
             lam *= 8
-        if not improved or rel < 1e-6:
+        if not improved or rel < 1e-5:
             status = 1 if improved else 2
             break
     R, t, P, X = unpack(x)

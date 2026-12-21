@@ -162,10 +162,20 @@ class WorkerSignals(QObject):
 
 
 class Worker(QRunnable):
+    _alive = set()   # keep Python wrappers alive until their results are delivered (PySide ownership)
+
     def __init__(self, fn, *a, **kw):
         super().__init__()
+        self.setAutoDelete(False)
         self.fn, self.a, self.kw = fn, a, kw
         self.signals = WorkerSignals()
+        Worker._alive.add(self)
+        self.signals.done.connect(self._release)
+        self.signals.failed.connect(self._release)
+
+    def _release(self, *_):
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(1000, lambda: Worker._alive.discard(self))   # after all slots have run
 
     def run(self):
         try:

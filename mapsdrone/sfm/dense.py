@@ -5,8 +5,9 @@ overlapping images; photo-consistency is the normalised cross-correlation (NCC)
 of a small object-space patch between a reference view (the most nadir camera
 over the cell) and every other view. Occlusions are handled by averaging only the
 best views. A coarse-to-fine sweep keeps the number of hypotheses small, then a
-parabolic fit gives sub-step heights. Heavy work runs on the GPU (CuPy / PyTorch)
-when available, otherwise on multi-threaded OpenCV.
+parabolic fit gives sub-step heights. All image work runs through OpenCV on the GPU
+(OpenCL: NVIDIA, AMD, Intel) when one is found, otherwise multi-threaded on the CPU,
+with tiles processed in parallel.
 """
 from __future__ import annotations
 
@@ -28,40 +29,48 @@ class DenseView:
 
 
 class _Ops:
-    """Sampling and box filtering on CPU (OpenCV) or GPU (CuPy)."""
+    """Image operations through OpenCV: on the GPU via OpenCL (UMat) when a GPU driver offers it,
+    otherwise multi-threaded on the CPU. The same code path serves both."""
 
-    def __init__(self):
-        info = gpu.detect()
-        self.cupy = info.available and info.backend == "cupy"
-        if self.cupy:
-            import cupy as cp
-            from cupyx.scipy import ndimage as cnd
-            self.cp, self.cnd = cp, cnd
+    def __init__(self, use_gpu=None):
+        self.ocl = gpu.opencl_enabled() if use_gpu is None else use_gpu
+        if self.ocl:
+            cv2.ocl.setUseOpenCL(True)
 
-    def to_dev(self, a):
-        return self.cp.asarray(a) if self.cupy else a
+    def up(self, a):
+        a = np.ascontiguousarray(a, dtype=np.float32)
+        return cv2.UMat(a) if self.ocl else a
 
-    def to_host(self, a):
-        return a.get() if self.cupy else a
+    def down(self, a):
+        return a.get() if isinstance(a, cv2.UMat) else a
 
-    def sample(self, img, u, v):
-        """Bilinear sample; NaN outside the image."""
-        if self.cupy:
-            cp = self.cp
-            out = self.cnd.map_coordinates(img, cp.stack([v, u]), order=1, mode="constant", cval=cp.nan)
-            return out
-        out = cv2.remap(img, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR,
-                        borderMode=cv2.BORDER_CONSTANT, borderValue=np.nan)
-        return out
 
-    def box(self, a, k):
-        if self.cupy:
-            return self.cnd.uniform_filter(a, k, mode="nearest")
-        return cv2.boxFilter(a, -1, (k, k), borderType=cv2.BORDER_REFLECT)
+def _proj_setup(ops, view, X, Y):
+    """Per-view constants: camera coordinates are linear in Z (A + B*Z)."""
+    R, t = view.pose.R, view.pose.t
+    A = [ops.up(R[i, 0] * X + R[i, 1] * Y + t[i]) for i in range(3)]
+    return A, R[:, 2].astype(float)
 
-    @property
-    def xp(self):
-        return self.cp if self.cupy else np
+
+def _project_dev(view, A, B, Z):
+    """Project Z hypotheses with lens distortion using OpenCV array ops (GPU or CPU)."""
+    cam = view.cam
+    xc = cv2.scaleAdd(Z, float(B[0]), A[0])
+    yc = cv2.scaleAdd(Z, float(B[1]), A[1])
+    zc = cv2.scaleAdd(Z, float(B[2]), A[2])
+    x = cv2.divide(xc, zc)
+    y = cv2.divide(yc, zc)
+    xx, yy, xy = cv2.multiply(x, x), cv2.multiply(y, y), cv2.multiply(x, y)
+    r2 = cv2.add(xx, yy)
+    k1, k2, k3 = (float(k) for k in cam.k)
+    p1, p2 = (float(p) for p in cam.p)
+    rad = cv2.addWeighted(r2, k3, r2, 0, k2)              # k2 + k3 r2
+    rad = cv2.addWeighted(cv2.multiply(rad, r2), 1, r2, 0, k1)
+    rad = cv2.addWeighted(cv2.multiply(rad, r2), 1, r2, 0, 1.0)   # 1 + k1 r2 + k2 r4 + k3 r6
+    xd = cv2.add(cv2.multiply(x, rad), cv2.addWeighted(xy, 2 * p1, cv2.add(r2, cv2.multiply(xx, 2.0)), p2, 0))
+    yd = cv2.add(cv2.multiply(y, rad), cv2.addWeighted(xy, 2 * p2, cv2.add(r2, cv2.multiply(yy, 2.0)), p1, 0))
+    f = float(cam.f)
+    return cv2.addWeighted(xd, f, xd, 0, float(cam.cx)), cv2.addWeighted(yd, f, yd, 0, float(cam.cy))
 
 
 def project_grid(view: DenseView, X, Y, Z, xp=np):
@@ -80,46 +89,68 @@ def project_grid(view: DenseView, X, Y, Z, xp=np):
     return (cam.f * xd + cam.cx).astype(xp.float32), (cam.f * yd + cam.cy).astype(xp.float32)
 
 
-def _sweep(ops, views, X, Y, zbase, offsets, patch, topk):
-    """Evaluate hypotheses Z = zbase + offsets[k]. Returns cost volume (K, H, W) of NCC scores."""
-    xp = ops.xp
-    Xd, Yd, zb = ops.to_dev(X), ops.to_dev(Y), ops.to_dev(zbase)
-    # reference view per cell: the camera whose centre is horizontally closest
+def _sweep(ops, views, grays, X, Y, zbase, offsets, patch, topk):
+    """Evaluate hypotheses Z = zbase + offsets[k]. Returns cost volume (K, H, W) of NCC scores (host)."""
+    V = len(views)
     C = np.array([v.center for v in views])
     d2 = (X[None] - C[:, 0, None, None]) ** 2 + (Y[None] - C[:, 1, None, None]) ** 2
-    ref = ops.to_dev(np.argmin(d2, axis=0))
+    ref = np.argmin(d2, axis=0)
+    refm = [ops.up((ref == vi).astype(np.float32)) for vi in range(V)]
+    notref = [ops.up((ref != vi).astype(np.float32)) for vi in range(V)]
+    setup = [_proj_setup(ops, v, X, Y) for v in views]
+    zb = ops.up(zbase)
     K = len(offsets)
-    scores = xp.full((K,) + X.shape, -1.0, dtype=xp.float32)
-    eps = 1e-7  # variance floor (images in 0..1)
-    grays = [ops.to_dev(v.gray) for v in views]
+    scores = np.empty((K,) + X.shape, np.float32)
+    eps = 1e-7
+    ksz = (patch, patch)
+    box = lambda a: cv2.boxFilter(a, -1, ksz, borderType=cv2.BORDER_REFLECT)
     for k, off in enumerate(offsets):
-        Z = zb + off
-        samples = []
-        for v, g in zip(views, grays):
-            u, w = project_grid(v, Xd, Yd, Z, xp)
-            samples.append(ops.sample(g, xp.nan_to_num(u, nan=-10), xp.nan_to_num(w, nan=-10)))
-        S = xp.stack(samples)                     # V,H,W
-        valid = xp.isfinite(S)
-        S0 = xp.where(valid, S, 0)
-        Iref = xp.take_along_axis(S0, ref[None], 0)[0]
-        mr = ops.box(Iref, patch)
-        vr = ops.box(Iref * Iref, patch) - mr * mr
-        nccs = []
-        for vi in range(len(views)):
-            Iv = S0[vi]
-            mv = ops.box(Iv, patch)
-            vv = ops.box(Iv * Iv, patch) - mv * mv
-            cov = ops.box(Iv * Iref, patch) - mv * mr
-            ncc = cov / xp.sqrt(xp.maximum(vv * vr, eps * eps))
-            ok = valid[vi] & (ref != vi) & (vv > eps) & (vr > eps)
-            nccs.append(xp.where(ok, ncc, xp.nan))
-        N = xp.stack(nccs)
-        N = xp.where(xp.isfinite(N), N, -2.0)
-        N = -xp.sort(-N, axis=0)[:topk]           # best views (occlusion robust)
-        cnt = (N > -1.5).sum(0)
-        sc = xp.where(cnt >= 1, xp.where(N > -1.5, N, 0).sum(0) / xp.maximum(cnt, 1), -1.0)
-        scores[k] = sc.astype(xp.float32)
-    return ops.to_host(scores)
+        Z = cv2.add(zb, float(off))
+        S, M = [], []
+        for v, g, (A, B) in zip(views, grays, setup):
+            u, w = _project_dev(v, A, B, Z)
+            h, wd = v.gray.shape
+            S.append(cv2.remap(g, u, w, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0))
+            inside = cv2.bitwise_and(cv2.inRange(u, 0, wd - 1.001), cv2.inRange(w, 0, h - 1.001))
+            M.append(cv2.multiply(inside, 1.0 / 255, dtype=cv2.CV_32F))
+        Iref = None
+        Vref = None
+        for vi in range(V):
+            a = cv2.multiply(S[vi], refm[vi])
+            m = cv2.multiply(M[vi], refm[vi])
+            Iref = a if Iref is None else cv2.add(Iref, a)
+            Vref = m if Vref is None else cv2.add(Vref, m)
+        mr = box(Iref)
+        vr = cv2.subtract(box(cv2.multiply(Iref, Iref)), cv2.multiply(mr, mr))
+        okr = cv2.multiply(Vref, cv2.threshold(vr, eps, 1.0, cv2.THRESH_BINARY)[1])
+        top = [None] * topk
+        for vi in range(V):
+            Iv = S[vi]
+            mv = box(Iv)
+            vv = cv2.subtract(box(cv2.multiply(Iv, Iv)), cv2.multiply(mv, mv))
+            cov = cv2.subtract(box(cv2.multiply(Iv, Iref)), cv2.multiply(mv, mr))
+            den = cv2.sqrt(cv2.max(cv2.multiply(vv, vr), eps * eps))
+            ncc = cv2.divide(cov, den)
+            ok = cv2.multiply(cv2.multiply(M[vi], notref[vi]), cv2.multiply(okr, cv2.threshold(vv, eps, 1.0, cv2.THRESH_BINARY)[1]))
+            n = cv2.subtract(cv2.multiply(cv2.add(ncc, 2.0), ok), 2.0)     # -2 where not usable
+            # running top-k (occlusion robust: average of the best views)
+            for j in range(topk):
+                if top[j] is None:
+                    top[j] = n
+                    break
+                hi, lo = cv2.max(top[j], n), cv2.min(top[j], n)
+                top[j], n = hi, lo
+        tot, cnt = None, None
+        for t in top:
+            if t is None:
+                continue
+            m = cv2.threshold(t, -1.5, 1.0, cv2.THRESH_BINARY)[1]
+            tm = cv2.multiply(t, m)
+            tot = tm if tot is None else cv2.add(tot, tm)
+            cnt = m if cnt is None else cv2.add(cnt, m)
+        tot, cnt = ops.down(tot), ops.down(cnt)
+        scores[k] = np.where(cnt >= 1, tot / np.maximum(cnt, 1), -1.0)
+    return scores
 
 
 def _winner(scores, offsets):
@@ -137,27 +168,51 @@ def _winner(scores, offsets):
 
 
 def dense_dsm(views, x0, y0, cell, nr, nc, zinit, zrange, gsd, patch=5, topk=3, min_score=0.45,
-              tile=384, log=print, progress=None):
-    """Compute a DSM by coarse-to-fine plane sweep.
+              tile=384, log=print, progress=None, workers=None, use_gpu=None):
+    """Compute a DSM by coarse-to-fine plane sweep, tiles processed in parallel.
 
     zinit: (nr,nc) initial surface (from sparse points), zrange: +/- search half-range in metres.
     Returns (Z, score) arrays.
     """
-    ops = _Ops()
+    import os
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    ops = _Ops(use_gpu)
+    log(f"Dense matching on {'GPU (OpenCL)' if ops.ocl else 'CPU'}")
     Z = np.full((nr, nc), np.nan, np.float32)
     SC = np.full((nr, nc), np.nan, np.float32)
     centers = np.array([v.center for v in views])
+    from collections import OrderedDict
+    grays_dev = OrderedDict()
+    lock = threading.Lock()
+    # keep at most ~40 % of the GPU memory for cached images (least recently used are released)
+    mem_mb = gpu.detect().memory_mb or 4096
+    max_cached = max(12, int(0.4 * mem_mb * 2**20 / max(views[0].gray.nbytes, 1)))
+
+    def gray(vi):
+        if not ops.ocl:
+            return views[vi].gray
+        with lock:
+            if vi in grays_dev:
+                grays_dev.move_to_end(vi)
+            else:
+                grays_dev[vi] = ops.up(views[vi].gray)
+                while len(grays_dev) > max_cached:
+                    grays_dev.popitem(last=False)
+            return grays_dev[vi]
+
     tiles = [(r, c) for r in range(0, nr, tile) for c in range(0, nc, tile)]
-    for ti, (r0, c0) in enumerate(tiles):
+
+    def run_tile(rc):
+        r0, c0 = rc
         r1, c1 = min(r0 + tile, nr), min(c0 + tile, nc)
         xs = x0 + (np.arange(c0, c1) + 0.5) * cell
         ys = y0 - (np.arange(r0, r1) + 0.5) * cell
         X, Y = np.meshgrid(xs, ys)
         zb = zinit[r0:r1, c0:c1].astype(np.float64)
         if not np.isfinite(zb).any():
-            continue
+            return
         zb = np.where(np.isfinite(zb), zb, np.nanmedian(zb))
-        # views overlapping this tile
         zm = float(np.nanmedian(zb))
         sel = []
         for vi, v in enumerate(views):
@@ -166,33 +221,40 @@ def dense_dsm(views, x0, y0, cell, nr, nc, zinit, zrange, gsd, patch=5, topk=3, 
             if inside.mean() > 0.02:
                 sel.append(vi)
         if len(sel) < 2:
-            continue
-        # limit to the 10 most nadir views over the tile centre
+            return
         cx, cy = xs.mean(), ys.mean()
         sel = sorted(sel, key=lambda i: (centers[i, 0] - cx) ** 2 + (centers[i, 1] - cy) ** 2)[:10]
         vs = [views[i] for i in sel]
-        # coarse pass at 1/4 resolution
+        gs = [gray(i) for i in sel]
+        # coarse pass at 1/4 resolution over the full search range
         f = 4
         Xc, Yc = X[::f, ::f], Y[::f, ::f]
         zbc = zb[::f, ::f]
         step_c = max(gsd * f, zrange / 48)
         offs_c = np.arange(-zrange, zrange + 1e-9, step_c)
-        sc = _sweep(ops, vs, Xc, Yc, zbc, offs_c, 3, topk)
+        sc = _sweep(ops, vs, gs, Xc, Yc, zbc, offs_c, 3, topk)
         dz, _ = _winner(sc, offs_c)
         zc = ndimage.median_filter(zbc + dz, 3)
         zc_up = cv2.resize(zc.astype(np.float32), (X.shape[1], X.shape[0]), interpolation=cv2.INTER_LINEAR)
-        # fine pass around the coarse surface
-        step_f = max(gsd * 0.5, 0.01)
-        half = max(2.5 * step_c, 6 * step_f)
+        # fine pass: narrow band around the coarse surface (about 17 hypotheses), sub-step by parabola
+        half = 2.0 * step_c
+        step_f = max(gsd * 0.75, 2 * half / 16)
         offs_f = np.arange(-half, half + 1e-9, step_f)
-        sf = _sweep(ops, vs, X, Y, zc_up, offs_f, patch, topk)
+        sf = _sweep(ops, vs, gs, X, Y, zc_up, offs_f, patch, topk)
         dzf, best = _winner(sf, offs_f)
         z = zc_up + dzf
         z[best < min_score] = np.nan
         Z[r0:r1, c0:c1] = z
         SC[r0:r1, c0:c1] = best
-        if progress:
-            progress(ti + 1, len(tiles))
+
+    n_workers = workers or (2 if ops.ocl else max(1, min(8, (os.cpu_count() or 2) // 2)))
+    done = 0
+    with ThreadPoolExecutor(n_workers) as ex:
+        for _ in ex.map(run_tile, tiles):
+            done += 1
+            if progress:
+                progress(done, len(tiles))
+    grays_dev.clear()
     # clean: median filter of valid cells, remove isolated outliers
     filled = np.where(np.isfinite(Z), Z, np.nanmedian(Z))
     med = ndimage.median_filter(filled, 5)
@@ -202,17 +264,38 @@ def dense_dsm(views, x0, y0, cell, nr, nc, zinit, zrange, gsd, patch=5, topk=3, 
 
 
 def render_depth(view: DenseView, X, Y, Z, scale=0.25):
-    """Z-buffer of the surface as seen from a camera (for orthophoto visibility)."""
+    """Z-buffer of the surface as seen from a camera (for orthophoto visibility).
+
+    Only DSM cells inside the camera footprint are projected, decimated to about the
+    z-buffer pixel size, so memory stays small for very large DSMs."""
     h, w = view.gray.shape
     hs, ws = max(int(h * scale), 1), max(int(w * scale), 1)
-    m = np.isfinite(Z)
-    u, v = project_grid(view, X[m], Y[m], Z[m])
-    Xc = (view.pose.R @ np.vstack([X[m], Y[m], Z[m]])).T + view.pose.t
-    d = Xc[:, 2]
-    ui, vi = (u * scale).astype(int), (v * scale).astype(int)
-    ok = (ui >= 0) & (ui < ws) & (vi >= 0) & (vi < hs) & (d > 0)
     buf = np.full(hs * ws, np.inf, np.float32)
-    np.minimum.at(buf, vi[ok] * ws + ui[ok], d[ok])
+    # footprint bounding box from the image corners at the median height
+    zmed = float(np.nanmedian(Z))
+    cell = abs(float(X[0, 1] - X[0, 0])) if X.shape[1] > 1 else 1.0
+    gsd_buf = float(np.linalg.norm(view.center - np.array([view.center[0], view.center[1], zmed]))) / view.cam.f / scale
+    stride = max(1, int(gsd_buf / cell / 1.5))
+    rays = view.cam.undistort_pixels(np.array([[0, 0], [w, 0], [0, h], [w, h]], float))
+    d = np.column_stack([rays, np.ones(4)]) @ view.pose.R       # world directions
+    lam = (zmed - view.center[2]) / np.where(np.abs(d[:, 2]) > 1e-9, d[:, 2], 1e-9)
+    corners = view.center[None, :2] + lam[:, None] * d[:, :2]
+    pad = 0.25 * (corners.max(0) - corners.min(0)) + 2 * cell
+    xmin, ymin = corners.min(0) - pad
+    xmax, ymax = corners.max(0) + pad
+    c0 = max(int((xmin - X[0, 0]) / cell), 0)
+    c1 = min(int((xmax - X[0, 0]) / cell) + 1, X.shape[1])
+    r0 = max(int((Y[0, 0] - ymax) / cell), 0)
+    r1 = min(int((Y[0, 0] - ymin) / cell) + 1, X.shape[0])
+    if c1 > c0 and r1 > r0:
+        Xs, Ys, Zs = (a[r0:r1:stride, c0:c1:stride] for a in (X, Y, Z))
+        m = np.isfinite(Zs)
+        xs, ys, zs = Xs[m], Ys[m], Zs[m]
+        u, v = project_grid(view, xs, ys, zs)
+        dep = view.pose.R[2, 0] * xs + view.pose.R[2, 1] * ys + view.pose.R[2, 2] * zs + view.pose.t[2]
+        ui, vi = (np.nan_to_num(u, nan=-1) * scale).astype(int), (np.nan_to_num(v, nan=-1) * scale).astype(int)
+        ok = (ui >= 0) & (ui < ws) & (vi >= 0) & (vi < hs) & (dep > 0)
+        np.minimum.at(buf, vi[ok] * ws + ui[ok], dep[ok].astype(np.float32))
     buf = buf.reshape(hs, ws)
-    buf = ndimage.grey_erosion(buf, 3)  # close pin-holes between projected cells
+    buf = ndimage.grey_erosion(buf, 3 + 2 * (stride > 1))  # close pin-holes between projected cells
     return buf, scale

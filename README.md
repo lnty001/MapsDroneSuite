@@ -11,6 +11,8 @@ open pits, mine infrastructure, buildings, underground tunnels and geological ex
 
 ![Main window](docs/images/main_window_dark.png)
 
+![3D view](docs/images/main_window_3d.png)
+
 ---
 
 ## Features
@@ -27,7 +29,9 @@ open pits, mine infrastructure, buildings, underground tunnels and geological ex
 | **Volumes** | **Exact TIN prism** method (triangles split along the base so cut and fill are exact), **grid Simpson** and **grid average** methods computed side by side as a cross-check, **average end area** and **prismoidal** from cross sections. Bases: triangulated toe, best-fit plane, mean toe, lowest point, fixed level, or another surface. Cut/fill between two surveys, **auto-detection of stockpiles**, **elevation-area-capacity curves** for dams, TSFs and reservoirs, tonnage with density and swell factor. |
 | **Vectorisation & plans** | Crest and toe lines from slope breaks, stockpile footprints, spot heights, orthophoto classes (water, vegetation, roads). **Surface plan sheets** A4-A0 with coordinate grid, north arrow (top right), legend (bottom left), title block (bottom right), CRS panel and scale bar, following international drafting practice. All layers to **DXF** (AutoCAD / Surpac / Datamine / Vulcan import). |
 | **Report** | PDF report: CRS and geodetic parameters (ISO 19111), acquisition, GCP residuals and accuracy to **ASPRS Positional Accuracy Standards Ed. 2 (2023)** and **NSSDA 95%** (FGDC-STD-007.3-1998), surfaces and kriging variogram, contour QC, volumes with method comparison and uncertainty, standards list and sign-off. |
-| **GPU** | Detects the installed GPU at start-up (NVIDIA via CuPy or PyTorch, AMD ROCm, Apple MPS, Intel XPU; OpenCL and nvidia-smi probing) and runs IDW, kriging and other heavy array work on it. Falls back to multi-threaded CPU. The status bar shows the active device. |
+| **GPU** | Detects the installed graphics card at start-up and uses it automatically: **any NVIDIA, AMD or Intel GPU through its normal driver (OpenCL)** for feature matching, dense matching and image work, also in the Windows .exe with nothing extra to install; CuPy / PyTorch (CUDA, ROCm, MPS) when running from source. Falls back to multi-threaded CPU. The status bar shows the active device; File ▸ Options can switch the GPU off. |
+| **3D view** | Orbit, pan and zoom dense point clouds (RGB, elevation or classification colours) and DSM/DTM models draped with the orthophoto; vertical exaggeration, top view, snapshots. |
+| **Projects** | **File** menu with New, Open, Open recent, Save, Save as, Close, Import, Export, report, project properties, options and Exit (standard shortcuts Ctrl+N/O/S/Shift+S/W/P/Q). A project is one `.mdsproj` file holding every layer, GCPs and volumes; double-click it to open. |
 | **Interface** | Office-style ribbon (Home, Photogrammetry, LiDAR & Scans, Surfaces, Contours, Volumes, Georeference, Vectorise & Plans, Reports, View), layer tree, properties, results table, log. Two high-contrast themes (**Midnight Mine** dark and **Daylight Survey** light), WCAG AA or better. All heavy jobs run in the background. |
 
 ## Photogrammetry engine
@@ -49,6 +53,8 @@ same way any engineering program uses maths libraries.
 | Products | Coloured, classified LAZ point cloud; DSM GeoTIFF; DTM (SMRF ground filter + TIN); **true orthophoto** with z-buffer visibility, exposure balancing and seam feathering (RGBA GeoTIFF); sparse cloud; camera report; processing report (JSON) |
 
 Quality presets: *ultra* (full resolution), *high* (half), *medium* (quarter), *low* (eighth) image scale for dense matching.
+
+**Speed:** a 105-image RTK flight (simulated) processes end to end in 6.5 minutes on a 4-core CPU without a GPU; on a workstation with a graphics card, matching and dense matching run on the GPU. Every run writes `processing_log.txt` next to the products.
 
 **Tested on a simulated RTK survey** (`mapsdrone simulate`, 18 images, known terrain, lens distortion k1 = -0.06):
 all images registered, reprojection 0.33 px, self-calibrated k1 = -0.060, GNSS camera residuals 2.6 / 2.7 / 5.3 cm (E/N/Z),

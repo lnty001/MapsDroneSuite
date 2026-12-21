@@ -118,11 +118,19 @@ def match_descriptors(f1: Features, f2: Features, ratio=0.8):
         return np.zeros((0, 2), int)
     d1 = f1.desc / np.linalg.norm(f1.desc, axis=1, keepdims=True)
     d2 = f2.desc / np.linalg.norm(f2.desc, axis=1, keepdims=True)
-    if gpu.detect().available:
+    info = gpu.detect()
+    if info.available and info.backend in ("cupy", "torch"):
         return _mutual_ratio_match_gpu(d1, d2, ratio)
-    flann = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=64))
-    m12 = flann.knnMatch(d1, d2, k=2)
-    m21 = flann.knnMatch(d2, d1, k=1)
+    if gpu.opencl_enabled():
+        # brute-force matching on the GPU through OpenCL (any vendor)
+        bf = cv2.BFMatcher(cv2.NORM_L2)
+        u1, u2 = cv2.UMat(np.ascontiguousarray(d1, np.float32)), cv2.UMat(np.ascontiguousarray(d2, np.float32))
+        m12 = bf.knnMatch(u1, u2, k=2)
+        m21 = bf.knnMatch(u2, u1, k=1)
+    else:
+        flann = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=64))
+        m12 = flann.knnMatch(d1, d2, k=2)
+        m21 = flann.knnMatch(d2, d1, k=1)
     back = np.full(len(d2), -1)
     for m in m21:
         if m:

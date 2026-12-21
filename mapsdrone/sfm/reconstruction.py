@@ -240,12 +240,27 @@ class IncrementalSfM:
     def bundle(self, refine_intr="focal_k", gps_sigma=None, max_nfev=40, gcp=None, max_points=60000):
         img_ids, slot, oi, op, ouv = self._arrays()
         subset = None
+        max_points = int(min(max_points, max(20000, 300 * len(img_ids))))
         if len(self._pts) > max_points:
-            # adjust a well-distributed subset (longest tracks first), re-triangulate the rest afterwards
+            # adjust a well-distributed subset: in every image, the longest tracks in each cell of a
+            # 6 x 4 grid; the remaining points are re-triangulated from the adjusted cameras afterwards
             lengths = np.bincount(op, minlength=len(self._pts))
             rng = np.random.default_rng(0)
             score = lengths + rng.random(len(lengths))
-            subset = np.sort(np.argsort(-score)[:max_points])
+            ws = np.array([self.cams[self.cam_of[i]].width for i in img_ids], float)[oi]
+            hs = np.array([self.cams[self.cam_of[i]].height for i in img_ids], float)[oi]
+            gx = np.clip((ouv[:, 0] / ws * 6).astype(int), 0, 5)
+            gy = np.clip((ouv[:, 1] / hs * 4).astype(int), 0, 3)
+            cellid = oi * 24 + gy * 6 + gx
+            order = np.lexsort((-score[op], cellid))
+            cs = cellid[order]
+            start = np.r_[0, np.nonzero(np.diff(cs))[0] + 1]
+            rank = np.arange(len(cs)) - np.repeat(start, np.diff(np.r_[start, len(cs)]))
+            per_cell = max(2, int(np.ceil(max_points * max(np.mean(lengths), 2) / max(len(start), 1))))
+            chosen = np.unique(op[order[rank < per_cell]])
+            if len(chosen) > max_points:
+                chosen = chosen[np.argsort(-score[chosen])[:max_points]]
+            subset = np.sort(chosen)
             keep = np.zeros(len(self._pts), bool)
             keep[subset] = True
             remap = -np.ones(len(self._pts), int)

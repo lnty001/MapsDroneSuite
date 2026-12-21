@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -48,11 +49,39 @@ def _log_default(msg):
 
 
 def run_pipeline(images_dir, out_dir, opts: PhotogrammetryOptions | None = None, gcps=None, log=_log_default, progress=None):
-    """Process a folder of drone images. Returns a dict of product paths and statistics."""
-    from ..core import photogrammetry as P
-    opts = opts or PhotogrammetryOptions()
+    """Process a folder of drone images. Returns a dict of product paths and statistics.
+
+    Everything logged is also written to <out_dir>/processing_log.txt, including the full error
+    report if processing stops, so a failed job can be diagnosed afterwards."""
+    import platform
+    import traceback
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    fh = open(out / "processing_log.txt", "a", encoding="utf-8")
+
+    def tee(msg):
+        fh.write(f"{time.strftime('%H:%M:%S')}  {msg}\n")
+        fh.flush()
+        log(msg)
+
+    tee(f"==== MapsDrone {__import__('mapsdrone').__version__} | {platform.platform()} | {os.cpu_count()} CPU threads ====")
+    try:
+        return _run(images_dir, out, opts, gcps, tee, progress)
+    except MemoryError:
+        tee("ERROR: out of memory. Use a lower quality setting or close other programs.")
+        fh.write(traceback.format_exc())
+        raise
+    except Exception as exc:
+        tee(f"ERROR: {type(exc).__name__}: {exc}")
+        fh.write(traceback.format_exc())
+        raise
+    finally:
+        fh.close()
+
+
+def _run(images_dir, out, opts, gcps, log, progress):
+    from ..core import photogrammetry as P
+    opts = opts or PhotogrammetryOptions()
     t0 = time.time()
     feat_dim, dense_scale, cell_gsd = QUALITY[opts.quality]
     stage = lambda name, frac: progress and progress(name, frac)
@@ -130,6 +159,17 @@ def run_pipeline(images_dir, out_dir, opts: PhotogrammetryOptions | None = None,
         stats["gcp"] = gstats
 
     rec = sfm.finish()
+    # drop far-away points (near-parallel rays, sky, reflections) that would break bounds and LAS scaling
+    cc = np.array([rec.poses[i].center for i in reg])
+    hgt = max(float(np.median(cc[:, 2]) - np.median(rec.points[:, 2])), 1.0)
+    keep = (np.isfinite(rec.points).all(1)
+            & (rec.points[:, 2] < cc[:, 2].min()) & (rec.points[:, 2] > cc[:, 2].min() - 4 * hgt)
+            & (rec.points[:, 0] > cc[:, 0].min() - 2 * hgt) & (rec.points[:, 0] < cc[:, 0].max() + 2 * hgt)
+            & (rec.points[:, 1] > cc[:, 1].min() - 2 * hgt) & (rec.points[:, 1] < cc[:, 1].max() + 2 * hgt))
+    if not keep.all():
+        log(f"Sparse cloud: removed {int((~keep).sum())} far outlier points")
+        rec.points, rec.colors = rec.points[keep], rec.colors[keep]
+        rec.track_of_point = [t for t, k in zip(rec.track_of_point, keep) if k]
     sparse = rec.points
     _write_cameras(out / "cameras.json", rec, cams, paths, origin, opts.crs)
     from ..core import lidar
@@ -163,6 +203,9 @@ def run_pipeline(images_dir, out_dir, opts: PhotogrammetryOptions | None = None,
     zrange = opts.zrange or float(np.clip(4 * np.nanstd(sparse[:, 2] - _sample(zi, sparse, x0, y0, cell)), 1.0, 8.0))
     Z, score = dense_dsm(views, x0, y0, cell, nr, nc, zi, zrange, gsd, min_score=opts.min_score, log=log,
                          progress=lambda a, b: stage("Dense matching", a / b))
+    cover = _coverage(views, x0, y0, cell, nr, nc, float(np.nanmedian(zi)))
+    need = 3 if (cover >= 3).mean() > 0.5 * (cover >= 2).mean() else 2
+    Z[cover < need] = np.nan          # block edges seen by too few photos give unreliable heights
     dsm = Grid(Z.astype(float), x0, y0, cell, opts.crs, "DSM", {"method": "MapsDrone multi-view plane sweep", "product": "DSM"})
     from ..core.surface import fill_gaps
     dsm = fill_gaps(dsm, 400)
@@ -235,6 +278,31 @@ def run_pipeline(images_dir, out_dir, opts: PhotogrammetryOptions | None = None,
 
 
 # ------------------------------------------------------------------------------ helpers
+def _coverage(views, x0, y0, cell, nr, nc, zref, margin=0.03):
+    """Number of photos whose footprint (at height zref, inset by margin) covers each DSM cell."""
+    import cv2
+    cnt = np.zeros((nr, nc), np.uint16)
+    for v in views:
+        h, w = v.gray.shape
+        px = np.array([[w * margin, h * margin], [w * (1 - margin), h * margin],
+                       [w * (1 - margin), h * (1 - margin)], [w * margin, h * (1 - margin)]])
+        # densify the border so lens distortion and tilt are followed
+        t = np.linspace(0, 1, 8, endpoint=False)[:, None]
+        border = np.vstack([px[k] + t * (px[(k + 1) % 4] - px[k]) for k in range(4)])
+        rays = v.cam.undistort_pixels(border)
+        d = np.column_stack([rays, np.ones(len(rays))]) @ v.pose.R
+        ok = d[:, 2] < -1e-6
+        if ok.sum() < 3:
+            continue
+        lam = (zref - v.center[2]) / d[ok, 2]
+        xy = v.center[None, :2] + lam[:, None] * d[ok, :2]
+        poly = np.column_stack([(xy[:, 0] - x0) / cell, (y0 - xy[:, 1]) / cell]).round().astype(np.int32)
+        m = np.zeros((nr, nc), np.uint8)
+        cv2.fillPoly(m, [poly], 1)
+        cnt += m
+    return cnt
+
+
 def _gps_bundle(sfm, gps_local, sigma):
     """Bundle adjustment with GNSS camera-centre priors (sigma: n_images x 3, combined per image)."""
     return sfm.bundle("full", gps_sigma=np.sqrt((sigma ** 2).mean(1)), max_nfev=60)

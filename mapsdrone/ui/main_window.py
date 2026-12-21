@@ -6,11 +6,11 @@ import json
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QThreadPool
-from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QTableWidget, QTableWidgetItem, QTreeWidget,
-                               QTreeWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSettings, Qt, QThreadPool
+from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap
+from PySide6.QtWidgets import (QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QTableWidget, QTableWidgetItem, QTabWidget,
+                               QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__
 from ..core import crs as CRSmod
@@ -22,6 +22,16 @@ from .widgets import MapCanvas, ParamDialog, Ribbon, Worker
 
 POINT_FILTER = "Point data (*.las *.laz *.ply *.e57 *.xyz *.txt *.csv *.pts);;All files (*)"
 RASTER_FILTER = "GeoTIFF (*.tif *.tiff);;All files (*)"
+PROJECT_FILTER = "MapsDrone project (*.mdsproj);;Project folder file (project.json);;All files (*)"
+ASSETS = Path(__file__).parent / "assets"
+
+
+def app_icon() -> QIcon:
+    ico = QIcon()
+    for f in ("eagle_256.png", "eagle.png"):
+        if (ASSETS / f).exists():
+            ico.addFile(str(ASSETS / f))
+    return ico
 
 
 class MainWindow(QMainWindow):
@@ -31,10 +41,16 @@ class MainWindow(QMainWindow):
         self.project = Project()
         self.pool = QThreadPool.globalInstance()
         self.results = []
-        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        self.dirty = False
+        self.settings = QSettings("MapsDrone", "MapsDroneSuite")
+        self.setWindowIcon(app_icon())
+        self._update_title()
         self.resize(1500, 920)
+        self.theme_name = str(self.settings.value("theme", theme)) if str(self.settings.value("theme", theme)) in THEMES else theme
+        if self.settings.value("use_gpu", "true") == "false":
+            gpu._FORCE_CPU = True
         self._build_ui()
-        self.apply_theme(theme)
+        self.apply_theme(self.theme_name)
         self.gpu_info = gpu.detect()
         self._update_gpu_badge()
         self.log(f"{APP_NAME} {__version__} ready. Compute device: {self.gpu_info.summary()}")
@@ -51,7 +67,11 @@ class MainWindow(QMainWindow):
         title.setObjectName("TitleBar")
         th = QHBoxLayout(title)
         th.setContentsMargins(14, 6, 14, 2)
-        t1 = QLabel("◆ MapsDrone Suite")
+        logo = QLabel()
+        logo.setPixmap(QPixmap(str(ASSETS / "eagle_256.png")).scaled(34, 34, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        logo.setStyleSheet("background: transparent;")
+        th.addWidget(logo)
+        t1 = QLabel("MapsDrone Suite")
         t1.setObjectName("AppTitle")
         t2 = QLabel("Mine survey processing · Drone photogrammetry · LiDAR · Scanners")
         t2.setObjectName("AppSubtitle")
@@ -73,7 +93,14 @@ class MainWindow(QMainWindow):
         self._build_ribbon()
         self.map = MapCanvas(THEMES[self.theme_name])
         self.map.cursor_moved.connect(self._cursor)
-        v.addWidget(self.map, 1)
+        from .view3d import View3D
+        self.view3d = View3D()
+        self.views = QTabWidget()
+        self.views.setObjectName("Views")
+        self.views.addTab(self.map, "2D Map")
+        self.views.addTab(self.view3d, "3D View")
+        self.views.currentChanged.connect(lambda i: self.refresh_3d() if i == 1 else None)
+        v.addWidget(self.views, 1)
         self.setCentralWidget(central)
 
         # docks
@@ -105,11 +132,153 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.coord_lbl, 1)
         sb.addPermanentWidget(self.progress)
         sb.addPermanentWidget(self.gpu_badge)
-        for key, slot in ((QKeySequence.Open, self.open_project), (QKeySequence.Save, self.save_project)):
-            a = QAction(self)
-            a.setShortcut(key)
-            a.triggered.connect(slot)
+        self._build_file_menu()
+
+    # ================================================================ File menu (backstage)
+    def _build_file_menu(self):
+        btn = QToolButton()
+        btn.setObjectName("FileButton")
+        btn.setText("  File  ")
+        btn.setPopupMode(QToolButton.InstantPopup)
+        m = QMenu(btn)
+        m.setObjectName("FileMenu")
+        self.file_menu = m
+
+        def act(menu, text, slot, key=None, tip=""):
+            a = QAction(text, self)
+            if key is not None:
+                a.setShortcut(key)
+                a.setShortcutContext(Qt.ApplicationShortcut)
+            a.setStatusTip(tip)
+            a.triggered.connect(lambda *_: slot())
+            menu.addAction(a)
             self.addAction(a)
+            return a
+
+        act(m, "New project", self.new_project, QKeySequence.New, "Start a new survey project")
+        act(m, "Open project…", self.open_project, QKeySequence.Open, "Open a .mdsproj project")
+        self.recent_menu = m.addMenu("Open recent")
+        self._fill_recent()
+        m.addSeparator()
+        act(m, "Save", self.save_project, QKeySequence.Save, "Save the project")
+        act(m, "Save as…", self.save_project_as, QKeySequence("Ctrl+Shift+S"), "Save the project under a new name")
+        act(m, "Close project", self.close_project, QKeySequence("Ctrl+W"))
+        m.addSeparator()
+        imp = m.addMenu("Import")
+        act(imp, "Drone images folder…", self.scan_images, QKeySequence("Ctrl+I"))
+        act(imp, "Point cloud / scan (LAS, LAZ, PLY, E57, XYZ)…", self.import_points)
+        act(imp, "Raster: DEM / DSM / orthophoto (GeoTIFF)…", self.import_raster)
+        act(imp, "GCPs / check points…", self.import_gcps)
+        act(imp, "Breaklines (DXF / CSV)…", self.import_breaklines)
+        act(imp, "Processed MapsDrone output folder…", self.load_results)
+        exp = m.addMenu("Export")
+        act(exp, "Point cloud (LAS / LAZ)…", self.export_las)
+        act(exp, "Surface (GeoTIFF)…", self.export_geotiff)
+        act(exp, "Contours (DXF)…", self.export_contours_dxf)
+        act(exp, "Contours (GeoJSON)…", self.export_contours_geojson)
+        act(exp, "Plan sheet (PDF / PNG)…", self.render_plan)
+        act(exp, "Plan (DXF for CAD)…", self.export_plan_dxf)
+        act(exp, "Results table (CSV / Excel)…", self.export_results)
+        act(exp, "3D view snapshot (PNG)…", lambda: self.view3d.snapshot())
+        act(m, "Survey report (PDF)…", self.build_report, QKeySequence.Print)
+        m.addSeparator()
+        act(m, "Project properties…", self.project_properties)
+        act(m, "Options…", self.options)
+        m.addSeparator()
+        act(m, "About MapsDrone Suite", self.about)
+        act(m, "Exit", self.close, QKeySequence("Ctrl+Q"))
+        btn.setMenu(m)
+        self.ribbon.setCornerWidget(btn, Qt.TopLeftCorner)
+
+    def _fill_recent(self):
+        self.recent_menu.clear()
+        files = [f for f in (self.settings.value("recent", []) or []) if f]
+        if isinstance(files, str):
+            files = [files]
+        for f in files[:10]:
+            a = self.recent_menu.addAction(f)
+            a.triggered.connect(lambda *_, f=f: self.open_project(f))
+        if not files:
+            self.recent_menu.addAction("(none)").setEnabled(False)
+
+    def _add_recent(self, path):
+        files = [f for f in (self.settings.value("recent", []) or []) if f]
+        if isinstance(files, str):
+            files = [files]
+        files = [str(path)] + [f for f in files if f != str(path)]
+        self.settings.setValue("recent", files[:10])
+        self._fill_recent()
+
+    def _update_title(self):
+        name = Path(self.project.path).stem if self.project.path else self.project.name
+        self.setWindowTitle(f"{'● ' if self.dirty else ''}{name} - {APP_NAME} {__version__}")
+
+    def mark_dirty(self, flag=True):
+        self.dirty = flag
+        self._update_title()
+
+    def _confirm_discard(self) -> bool:
+        """Ask to save unsaved changes. Returns False if the user cancels."""
+        if not self.dirty or not self.project.layers:
+            return True
+        r = QMessageBox.question(self, APP_NAME, "Save changes to the current project?",
+                                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        if r == QMessageBox.Cancel:
+            return False
+        if r == QMessageBox.Save:
+            return self.save_project(blocking=True)
+        return True
+
+    def closeEvent(self, ev):
+        if self._confirm_discard():
+            ev.accept()
+        else:
+            ev.ignore()
+
+    def refresh_3d(self):
+        self._sync_visibility()
+        self.view3d.set_background(tuple(int(THEMES[self.theme_name]["canvas"][i:i + 2], 16) for i in (1, 3, 5)))
+        self.view3d.set_layers(self.project.layers)
+
+    def show_3d(self):
+        self.views.setCurrentIndex(1)
+        self.refresh_3d()
+
+    def _sync_visibility(self):
+        visible = {}
+        for i in range(self.layers.topLevelItemCount()):
+            it = self.layers.topLevelItem(i)
+            visible[it.data(0, Qt.UserRole)] = it.checkState(0) == Qt.Checked
+        for l in self.project.layers:
+            l.visible = visible.get(l.name, True)
+
+    def project_properties(self):
+        p = self.project
+        v = ParamDialog.ask(self, "Project properties", [
+            ("name", "Project name", p.name, "str"), ("mine", "Mine", p.mine, "str"), ("site", "Site / area", p.site, "str"),
+            ("client", "Client", p.client, "str"), ("surveyor", "Surveyor", p.surveyor, "str"), ("notes", "Notes", p.notes, "str")])
+        if v:
+            for k, val in v.items():
+                setattr(p, k, val)
+            self.mark_dirty()
+
+    def options(self):
+        v = ParamDialog.ask(self, "Options", [
+            ("theme", "Theme", self.theme_name, list(THEMES)),
+            ("gpu", "Use the GPU when available", self.settings.value("use_gpu", "true") != "false", "bool"),
+            ("autosave", "Remind me to save after processing", self.settings.value("remind_save", "true") != "false", "bool")])
+        if not v:
+            return
+        self.apply_theme(v["theme"])
+        self.settings.setValue("theme", v["theme"])
+        self.settings.setValue("use_gpu", "true" if v["gpu"] else "false")
+        self.settings.setValue("remind_save", "true" if v["autosave"] else "false")
+        import os
+        os.environ["MAPSDRONE_FORCE_CPU"] = "0" if v["gpu"] else "1"
+        gpu._FORCE_CPU = not v["gpu"]
+        self.gpu_info = gpu.detect(force_refresh=True)
+        self._update_gpu_badge()
+        self.log(f"Compute device: {self.gpu_info.summary()}")
 
     def _dock(self, title, widget, area):
         d = QDockWidget(title, self)
@@ -126,6 +295,7 @@ class MainWindow(QMainWindow):
         g.add("New", "+", C["data"], self.new_project, "Start a new survey project")
         g.add("Open", "↥", C["data"], self.open_project, "Open a .mdsproj project folder")
         g.add("Save", "↧", C["data"], self.save_project, "Save the project (Ctrl+S)")
+        g.add("Save\nas", "⇩", C["data"], self.save_project_as, "Save the project under a new name (Ctrl+Shift+S)")
         g = R.group(p, "Import")
         g.add("Points /\nScan", "#cloud", C["lidar"], self.import_points, "LAS/LAZ, PLY, E57, XYZ, CSV from drones, TLS or mobile scanners")
         g.add("Raster\nDEM/Ortho", "▦", C["surface"], self.import_raster, "GeoTIFF DEM, DSM or orthophoto")
@@ -230,6 +400,10 @@ class MainWindow(QMainWindow):
         g = R.group(p, "Display")
         g.add("Zoom\nall", "⤢", C["view"], self.zoom_all)
         g.add("Redraw", "↻", C["view"], self.redraw)
+        g = R.group(p, "3D")
+        g.add("3D\nview", "◈", C["view"], self.show_3d, "Orbit, pan and zoom point clouds, DSM/DTM and orthophoto-draped models")
+        g.add("2D\nmap", "▦", C["view"], lambda: self.views.setCurrentIndex(0), "Back to the plan view")
+        g.add("3D\nsnapshot", "⎙", C["view"], lambda: self.view3d.snapshot(), "Save the 3D view as an image")
         g = R.group(p, "Theme")
         g.add("Dark", "◐", C["view"], lambda: self.apply_theme("Midnight Mine"), "High contrast dark theme")
         g.add("Light", "◑", C["view"], lambda: self.apply_theme("Daylight Survey"), "High contrast light theme")
@@ -243,6 +417,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "map"):
             self.map.apply_theme(THEMES[name])
             self.redraw()
+        if hasattr(self, "view3d"):
+            self.view3d.set_background(tuple(int(THEMES[name]["canvas"][i:i + 2], 16) for i in (1, 3, 5)))
 
     def _update_gpu_badge(self):
         i = self.gpu_info
@@ -297,6 +473,9 @@ class MainWindow(QMainWindow):
         self.layers.blockSignals(False)
         self.layers.setCurrentItem(it)
         self.redraw()
+        self.mark_dirty()
+        if self.views.currentIndex() == 1:
+            self.refresh_3d()
         return lyr
 
     def layer_by_name(self, name):
@@ -441,27 +620,79 @@ class MainWindow(QMainWindow):
 
     # ================================================================ HOME actions
     def new_project(self):
+        if not self._confirm_discard():
+            return
         self.project = Project(crs=self.crs)
         self.layers.clear()
+        self.view3d.origin = None
+        self.view3d.extent = None
+        self.view3d.set_layers([])
+        self.mark_dirty(False)
         self.redraw_full()
 
-    def save_project(self):
-        d = QFileDialog.getExistingDirectory(self, "Save project into folder") if not self.project.path else self.project.path
-        if d:
-            self.run("Saving project", self.project.save, lambda p: self.log(f"Saved to {p}"), d)
+    def close_project(self):
+        self.new_project()
 
-    def open_project(self):
-        d = QFileDialog.getExistingDirectory(self, "Open project folder")
-        if not d:
+    def save_project(self, blocking=False):
+        if not self.project.path or not str(self.project.path).lower().endswith(".mdsproj"):
+            return self.save_project_as(blocking)
+        return self._save_to(self.project.path, blocking)
+
+    def save_project_as(self, blocking=False):
+        start = self.project.path or str(Path.home() / f"{self.project.name or 'Survey'}.mdsproj")
+        path, _ = QFileDialog.getSaveFileName(self, "Save project as", str(Path(start).with_suffix(".mdsproj")),
+                                              "MapsDrone project (*.mdsproj)")
+        if not path:
+            return False
+        if not path.lower().endswith(".mdsproj"):
+            path += ".mdsproj"
+        return self._save_to(path, blocking)
+
+    def _save_to(self, path, blocking=False):
+        self._sync_visibility()
+        def done(p):
+            self._add_recent(p)
+            self.mark_dirty(False)
+            self.log(f"Project saved: {p}")
+        if blocking:
+            try:
+                done(self.project.save(path))
+                return True
+            except Exception as exc:
+                self.error(f"Could not save the project: {exc}")
+                return False
+        self.run("Saving project", self.project.save, done, path)
+        return True
+
+    def open_project(self, path=None):
+        if not self._confirm_discard():
+            return
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Open project", str(Path(self.project.path).parent) if self.project.path else "",
+                                                  PROJECT_FILTER)
+        if not path:
             return
         def loaded(p):
-            self.project = Project(crs=p.crs)
+            self.project = Project(name=p.name, crs=p.crs, mine=p.mine, site=p.site, surveyor=p.surveyor,
+                                   client=p.client, notes=p.notes)
+            self.project.gcps, self.project.adjustment, self.project.volumes = p.gcps, p.adjustment, p.volumes
             self.layers.clear()
+            self.view3d.origin = None
+            self.view3d.extent = None
             for l in p.layers:
                 self.add_layer(l.name, l.kind, l.data, l.source)
             self.project.path = p.path
+            idx = self.crs_box.findData(p.crs)
+            if idx >= 0:
+                self.crs_box.setCurrentIndex(idx)
+            for e in getattr(p, "load_errors", []):
+                self.log("Could not load layer " + e)
+            self._add_recent(path)
+            self.mark_dirty(False)
             self.redraw_full()
-        self.run("Opening project", Project.load, loaded, d)
+            if self.views.currentIndex() == 1:
+                self.refresh_3d()
+        self.run("Opening project", Project.load, loaded, path)
 
     def import_points(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import point cloud / scan", "", POINT_FILTER)

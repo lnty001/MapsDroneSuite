@@ -3,9 +3,12 @@
 MapsDrone looks for an installed GPU at start-up and routes heavy numeric work
 (IDW, kriging, grid differencing, point filtering) to it when possible:
 
-* NVIDIA CUDA through CuPy (preferred) or PyTorch
-* AMD / Intel / Apple through PyTorch (ROCm / XPU / MPS) or OpenCL detection
-* Falls back to multi-threaded NumPy on the CPU
+* NVIDIA CUDA through CuPy or PyTorch when installed (running from source)
+* Any GPU with an OpenCL driver (NVIDIA GeForce/RTX/Quadro, AMD Radeon, Intel Arc/Iris)
+  through OpenCV's OpenCL engine; this needs nothing but the normal graphics driver,
+  so it also works in the packaged Windows app
+* AMD / Intel / Apple through PyTorch (ROCm / XPU / MPS)
+* Falls back to multi-threaded NumPy/OpenCV on the CPU
 
 Every algorithm in ``mapsdrone.core`` is written against the ``xp`` array
 namespace returned by :func:`backend`, so the same code runs on CPU and GPU.
@@ -27,17 +30,21 @@ class GPUInfo:
     vendor: str = "none"
     name: str = "CPU only"
     memory_mb: int = 0
-    backend: str = "numpy"  # numpy | cupy | torch
+    backend: str = "numpy"  # numpy | cupy | torch | opencl
     driver: str = ""
     devices: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    opencl: bool = False     # OpenCV image operations run on the GPU through OpenCL
 
     def summary(self) -> str:
         if not self.available:
             cores = os.cpu_count() or 1
             return f"CPU ({cores} threads, NumPy)"
         mem = f", {self.memory_mb / 1024:.1f} GB" if self.memory_mb else ""
-        return f"{self.name}{mem} [{self.backend}]"
+        api = {"cupy": "CUDA", "torch": "PyTorch", "opencl": "OpenCL"}.get(self.backend, self.backend)
+        if self.opencl and self.backend != "opencl":
+            api += " + OpenCL"
+        return f"{self.name}{mem} [{api}]"
 
 
 _INFO: GPUInfo | None = None
@@ -75,6 +82,37 @@ def _probe_opencl(info: GPUInfo):
                                          "memory_mb": int(dev.global_mem_size / 2**20), "driver": dev.driver_version})
     except Exception as exc:  # pragma: no cover
         info.notes.append(f"OpenCL probe failed: {exc}")
+
+
+_OCL_GPU = 4  # cv2.ocl.Device.TYPE_GPU
+
+
+def _probe_opencv_ocl(info: GPUInfo):
+    """OpenCL devices through OpenCV (works with the stock graphics driver of any vendor)."""
+    try:
+        import cv2
+        if not cv2.ocl.haveOpenCL():
+            return None
+        cv2.ocl.setUseOpenCL(True)
+        dev = cv2.ocl.Device.getDefault()
+        allow_cpu = os.environ.get("MAPSDRONE_OPENCL_CPU", "0") == "1"   # testing on machines without a GPU
+        if not dev.available() or (not (dev.type() & _OCL_GPU) and not allow_cpu):
+            cv2.ocl.setUseOpenCL(False)
+            return None
+        d = {"vendor": dev.vendorName().strip(), "name": dev.name().strip(), "memory_mb": int(dev.globalMemSize() / 2**20),
+             "driver": dev.driverVersion().strip(), "api": "OpenCL"}
+        if not any(x["name"] == d["name"] for x in info.devices):
+            info.devices.append(d)
+        return d
+    except Exception as exc:  # pragma: no cover - driver dependent
+        info.notes.append(f"OpenCL probe failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def opencl_enabled() -> bool:
+    """True when OpenCV image operations (remap, filters, matching) should run on the GPU via OpenCL."""
+    info = detect()
+    return info.opencl and not _FORCE_CPU
 
 
 def detect(force_refresh: bool = False) -> GPUInfo:
@@ -117,11 +155,20 @@ def detect(force_refresh: bool = False) -> GPUInfo:
             except Exception as exc:
                 info.notes.append(f"PyTorch unavailable: {type(exc).__name__}")
 
+    ocl = None if _FORCE_CPU else _probe_opencv_ocl(info)
+    if ocl:
+        info.opencl = True
+        if not info.available:
+            info.available, info.backend = True, "opencl"
+            info.name, info.vendor, info.memory_mb, info.driver = ocl["name"], ocl["vendor"], ocl["memory_mb"], ocl["driver"]
+        info.notes.append(f"OpenCL GPU acceleration: {ocl['name']} ({ocl['vendor']}, driver {ocl['driver']})")
     if not info.available and info.devices:
         d = info.devices[0]
         info.notes.append(
-            f"GPU '{d['name']}' found but no GPU array library installed. "
-            "Install CuPy (pip install cupy-cuda12x) or PyTorch to enable acceleration.")
+            f"GPU '{d['name']}' found but its OpenCL driver is not available. Update the graphics driver "
+            "(NVIDIA / AMD / Intel) to enable GPU acceleration.")
+    if len(info.devices) > 1:
+        info.notes.append("GPUs found: " + "; ".join(f"{d['name']} ({d.get('memory_mb', 0) // 1024} GB)" for d in info.devices))
     info.notes.append(f"Host: {platform.system()} {platform.machine()}, {os.cpu_count()} CPU threads")
     _INFO = info
     return info

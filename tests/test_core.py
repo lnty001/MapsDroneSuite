@@ -141,3 +141,31 @@ def test_demo_end_to_end(tmp_path):
     out = run_demo(tmp_path)
     for f in ("survey_report.pdf", "surface_plan.png", "contours.dxf", "dtm.tif"):
         assert (out / f).stat().st_size > 1000
+
+
+def test_project_single_file_roundtrip(tmp_path):
+    from mapsdrone.core.project import Project
+    from mapsdrone.core.surface import Grid
+    from mapsdrone.core.lidar import PointCloud
+    p = Project(name="Pit 3", mine="Demo Mine")
+    p.add("DSM", "surface", Grid(np.arange(20.0).reshape(4, 5), 712400.0, 7802300.0, 1.0, "EPSG:20935", "DSM", {"method": "tin"}))
+    p.add("Cloud", "cloud", PointCloud(np.random.default_rng(0).random((100, 3)) * 10 + [712400, 7802300, 1200],
+                                       crs="EPSG:20935"))
+    p.add("Ortho", "ortho", {"rgb": np.zeros((4, 4, 3), np.uint8), "extent": (0, 1, 0, 1), "path": ""})
+    p.add("Lines", "vector", {"crest": [np.array([[0.0, 0.0], [1.0, 1.0]])]})
+    p.volumes = [{"name": "ROM", "fill": 123.4}]
+    path = p.save(tmp_path / "pit3.mdsproj")
+    assert path.exists() and path.is_file()
+    q = Project.load(path)
+    assert [l.kind for l in q.layers] == ["surface", "cloud", "ortho", "vector"]
+    assert np.allclose(q.layers[0].data.z, p.layers[0].data.z)
+    assert q.layers[0].data.meta.get("method") == "tin"
+    assert len(q.layers[1].data.xyz) == 100
+    assert q.volumes[0]["fill"] == 123.4 and q.mine == "Demo Mine"
+
+
+def test_gpu_detect_summary():
+    from mapsdrone.core import gpu
+    info = gpu.detect()
+    assert isinstance(info.summary(), str) and info.backend in ("numpy", "cupy", "torch", "opencl")
+    assert isinstance(gpu.opencl_enabled(), bool)
