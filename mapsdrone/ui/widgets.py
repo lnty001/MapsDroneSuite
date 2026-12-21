@@ -158,6 +158,7 @@ class WorkerSignals(QObject):
     done = Signal(object)
     failed = Signal(str)
     log = Signal(str)
+    progress = Signal(str, float)
 
 
 class Worker(QRunnable):

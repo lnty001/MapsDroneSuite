@@ -142,10 +142,11 @@ class MainWindow(QMainWindow):
         g = R.group(p, "Images")
         g.add("Scan\nimages", "#drone", C["photo"], self.scan_images, "Read EXIF/XMP: GNSS, RTK status, gimbal, GSD")
         g.add("Auto-tag\nGCPs", "#target", C["photo"], self.autotag_gcps, "Find GCP targets in photos automatically")
-        g = R.group(p, "Process (OpenDroneMap)")
-        g.add("Process\nfull", "▶", C["photo"], self.run_odm, "Point cloud, DSM, DTM, orthophoto, mesh. Uses GPU image when NVIDIA GPU found")
-        g.add("NodeODM\nserver", "☁", C["photo"], self.run_nodeodm, "Send to a NodeODM / WebODM processing server")
-        g.add("Load\nresults", "↥", C["photo"], self.load_odm, "Load ODM outputs into the project")
+        g = R.group(p, "Process (MapsDrone engine)")
+        g.add("Process\nimages", "▶", C["photo"], self.process_images,
+              "Raw drone images to dense point cloud, DSM, DTM and true orthophoto. Built-in SfM, bundle adjustment, "
+              "lens self-calibration and dense matching; uses the GPU when one is found")
+        g.add("Load\nresults", "↥", C["photo"], self.load_results, "Load a processed MapsDrone output folder")
         g = R.group(p, "Quick")
         g.add("Quick\nmosaic", "▦", C["photo"], self.quick_mosaic, "Fast field mosaic from EXIF (not survey grade)")
 
@@ -623,53 +624,52 @@ class MainWindow(QMainWindow):
         self.run("Auto-tagging GCPs", P.tag_gcps_in_images, lambda n: self.log(f"{n} GCP image observations found"),
                  self._images, self.project.gcps, self.crs)
 
-    def _odm_opts(self):
-        from ..core import photogrammetry as P
-        v = ParamDialog.ask(self, "Photogrammetry processing", [
-            ("quality", "Quality", "high", ["ultra", "high", "medium", "low"]),
-            ("ortho", "Orthophoto resolution (cm/px)", 2.0, "float"),
-            ("dem", "DEM resolution (cm/px)", 5.0, "float"),
-            ("slope", "Ground filter slope (pit walls: 0.4-0.7)", 0.15, "float"),
-            ("mesh", "3D mesh orthophoto (buildings, plant)", False, "bool"),
-            ("gpu", "GPU", "auto", ["auto", "on", "off"]),
-            ("project", "Output project folder", str(Path.home() / "MapsDrone_ODM"), "dir")],
-            "Produces dense point cloud (LAZ), DSM, DTM and orthophoto via OpenDroneMap. GCP image observations are used when tagged.")
-        if not v:
-            return None, None
-        return P.ODMOptions(quality=v["quality"], orthophoto_resolution_cm=v["ortho"], dem_resolution_cm=v["dem"],
-                            smrf_slope=v["slope"], use_3dmesh=v["mesh"], gpu=v["gpu"], crs=self.crs), v["project"]
-
-    def run_odm(self):
-        d = getattr(self, "_images_dir", None) or QFileDialog.getExistingDirectory(self, "Images folder")
+    def process_images(self):
+        d = getattr(self, "_images_dir", None) or QFileDialog.getExistingDirectory(self, "Raw drone images folder")
         if not d:
             return
-        opts, proj = self._odm_opts()
-        if not opts:
-            return
-        from ..core import photogrammetry as P
-        def work():
-            return P.run_odm(d, proj, opts, self.project.gcps, log=lambda m: None)
-        self.log("Command: " + " ".join(P.odm_command(d, proj, opts)))
-        self.run("OpenDroneMap processing", work, self._load_products)
-
-    def run_nodeodm(self):
-        d = getattr(self, "_images_dir", None) or QFileDialog.getExistingDirectory(self, "Images folder")
-        if not d:
-            return
-        opts, proj = self._odm_opts()
-        if not opts:
-            return
-        v = ParamDialog.ask(self, "NodeODM server", [("host", "Host", "localhost", "str"), ("port", "Port", 3000, "int")])
+        v = ParamDialog.ask(self, "Process drone images", [
+            ("quality", "Quality (image scale for dense matching)", "high", ["ultra", "high", "medium", "low"]),
+            ("ortho", "Orthophoto cell (cm, 0 = GSD)", 0.0, "float"),
+            ("dsm", "DSM cell (cm, 0 = auto)", 0.0, "float"),
+            ("gnss", "GNSS accuracy (m, 0 = from RTK flag in EXIF)", 0.0, "float"),
+            ("altoff", "Altitude offset (m, geoid / take-off)", 0.0, "float"),
+            ("use_gcp", "Use project GCPs / check points", True, "bool"),
+            ("panel", "GCP target size (m)", 0.9, "float"),
+            ("dtm", "Produce DTM (bare earth)", True, "bool"),
+            ("slope", "DTM slope tolerance (pit walls / dumps 0.4-0.8)", 0.6, "float"),
+            ("window", "DTM largest object to remove (m)", 12.0, "float"),
+            ("out", "Output folder", str(Path(d).parent / (Path(d).name + "_mapsdrone")), "dir")],
+            "MapsDrone's own photogrammetry engine: feature matching, global/incremental SfM, bundle adjustment with "
+            "GNSS/RTK and GCPs, lens self-calibration, dense matching, true orthophoto. No external programs.")
         if not v:
             return
-        from ..core import photogrammetry as P
-        self.run("NodeODM processing", P.run_nodeodm, self._load_products, d, opts, v["host"], v["port"], proj)
+        from ..sfm import PhotogrammetryOptions, run_pipeline
+        opts = PhotogrammetryOptions(
+            crs=self.crs, quality=v["quality"], ortho_cell=v["ortho"] / 100 or None, dsm_cell=v["dsm"] / 100 or None,
+            gnss_sigma_h=v["gnss"] or None, gnss_sigma_v=(2 * v["gnss"]) or None, altitude_offset=v["altoff"],
+            gcp_panel_m=v["panel"], dtm=v["dtm"], dtm_slope=v["slope"], dtm_window=v["window"])
+        gcps = self.project.gcps if v["use_gcp"] and self.project.gcps and len(self.project.gcps.points) else None
+        self.log(f"▶ Processing {d} -> {v['out']}")
+        w = Worker(run_pipeline, d, v["out"], opts, gcps)
+        w.kw.update(log=w.signals.log.emit, progress=w.signals.progress.emit)
+        w.signals.log.connect(self.log)
+        self.progress.setRange(0, 1000)
+        w.signals.progress.connect(lambda name, f: (self.progress.setValue(int(f * 1000)), self.progress.setFormat(f"{name} %p%")))
+        def done(res):
+            self.progress.setValue(1000)
+            self.progress.setFormat("%p%")
+            self._photo_stats = res
+            self._load_products({k: p for k, p in res.items() if k != "stats"})
+        w.signals.done.connect(done)
+        w.signals.failed.connect(self.error)
+        self.pool.start(w)
 
-    def load_odm(self):
-        d = QFileDialog.getExistingDirectory(self, "ODM project folder")
+    def load_results(self):
+        d = QFileDialog.getExistingDirectory(self, "MapsDrone output folder")
         if d:
             from ..core import photogrammetry as P
-            self._load_products(P.odm_products(d))
+            self._load_products(P.product_paths(d))
 
     def _load_products(self, prods):
         from ..core import lidar

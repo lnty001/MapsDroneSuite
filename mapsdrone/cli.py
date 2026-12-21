@@ -8,7 +8,8 @@ Examples
   mapsdrone contours dem.tif --interval 1 --smooth 1.5 -o contours.dxf
   mapsdrone volume dem.tif --toe toe.csv --base triangulated --density 1.8
   mapsdrone lidar scan.laz --ground --denoise --thin 0.1 -o clean.laz
-  mapsdrone odm images/ project/ --gcp gcp_list.txt --quality high
+  mapsdrone process images/ out/ --gcp control.csv --quality high --crs EPSG:20935
+  mapsdrone simulate sim/        (synthetic drone survey for testing the engine)
   mapsdrone demo out/
 """
 from __future__ import annotations
@@ -41,8 +42,15 @@ def main(argv=None):
     v.add_argument("--elevation", type=float); v.add_argument("--base-dem"); v.add_argument("--density", type=float); v.add_argument("--swell", type=float, default=1.0)
     li = sub.add_parser("lidar"); li.add_argument("file"); li.add_argument("--ground", action="store_true"); li.add_argument("--denoise", action="store_true")
     li.add_argument("--thin", type=float); li.add_argument("--slope", type=float, default=0.15); li.add_argument("--crs", default=""); li.add_argument("-o", "--out")
-    o = sub.add_parser("odm"); o.add_argument("images"); o.add_argument("project"); o.add_argument("--quality", default="high")
-    o.add_argument("--gcp"); o.add_argument("--crs", default="EPSG:20935"); o.add_argument("--dry-run", action="store_true")
+    o = sub.add_parser("process", help="raw drone images -> point cloud, DSM, DTM, true orthophoto (built-in engine)")
+    o.add_argument("images"); o.add_argument("out"); o.add_argument("--quality", default="high", choices=["ultra", "high", "medium", "low"])
+    o.add_argument("--gcp", help="GCP / check point file (CSV, TXT, XLSX); columns detected automatically")
+    o.add_argument("--crs", default="EPSG:20935"); o.add_argument("--gnss-sigma", type=float, help="GNSS horizontal sigma m (default from RTK flag)")
+    o.add_argument("--altitude-offset", type=float, default=0.0); o.add_argument("--no-dtm", action="store_true")
+    o.add_argument("--dtm-slope", type=float, default=0.6); o.add_argument("--dtm-window", type=float, default=12.0)
+    o.add_argument("--ortho-cell", type=float); o.add_argument("--dsm-cell", type=float)
+    m = sub.add_parser("simulate", help="write a synthetic drone survey (images with EXIF + GCP file)")
+    m.add_argument("out"); m.add_argument("--width", type=float, default=30.0); m.add_argument("--height", type=float, default=25.0)
     d = sub.add_parser("demo"); d.add_argument("out")
     a = ap.parse_args(argv)
 
@@ -115,13 +123,22 @@ def main(argv=None):
         print(json.dumps(pc.stats(), indent=2))
         if a.out:
             L.write_las(pc, a.out)
-    elif a.cmd == "odm":
-        from .core import photogrammetry as P
-        opts = P.ODMOptions(quality=a.quality, crs=a.crs, gcp_file=a.gcp)
-        if a.dry_run:
-            print(" ".join(P.odm_command(a.images, a.project, opts)))
-        else:
-            print(json.dumps(P.run_odm(a.images, a.project, opts), indent=2))
+    elif a.cmd == "process":
+        from .sfm import PhotogrammetryOptions, run_pipeline
+        gcps = None
+        if a.gcp:
+            from .core.gcp import load_gcps
+            gcps = load_gcps(a.gcp, a.crs)
+        opts = PhotogrammetryOptions(crs=a.crs, quality=a.quality, gnss_sigma_h=a.gnss_sigma,
+                                     gnss_sigma_v=None if a.gnss_sigma is None else 2 * a.gnss_sigma,
+                                     altitude_offset=a.altitude_offset, dtm=not a.no_dtm, dtm_slope=a.dtm_slope,
+                                     dtm_window=a.dtm_window, ortho_cell=a.ortho_cell, dsm_cell=a.dsm_cell)
+        res = run_pipeline(a.images, a.out, opts, gcps)
+        print(json.dumps(res, indent=2, default=str))
+    elif a.cmd == "simulate":
+        from .sfm.simulate import simulate_survey
+        simulate_survey(a.out, a.width, a.height)
+        print(f"Synthetic survey written to {a.out}")
     elif a.cmd == "demo":
         run_demo(a.out)
     return 0

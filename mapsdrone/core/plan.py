@@ -1,8 +1,10 @@
 """Mine surface plans: map sheet rendering (PNG/PDF) and CAD export (DXF).
 
-Sheet layout follows common mine survey drafting practice: grid with coordinate
-labels, north arrow, scale bar, legend, title block (mine, area, surveyor,
-date, CRS, datum, contour interval, scale) and a revision line.
+Sheet layout follows international drafting practice (ISO 5457 / ISO 7200 style):
+map frame with coordinate grid, north arrow in the top-right corner, legend in the
+bottom-left corner, title block in the bottom-right corner (mine, area, surveyor,
+checked, date, drawing no., revision, scale), and the coordinate reference system,
+datum, scale bar and notes in the panel between legend and title block.
 """
 from __future__ import annotations
 
@@ -43,16 +45,28 @@ def render_plan(path, grid: S.Grid | None = None, contours=None, ortho=None, ort
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.patches import FancyArrow, Rectangle
+    from matplotlib.patches import Rectangle
     info = info or PlanInfo()
     W, H = PAPER[paper]
     fig = plt.figure(figsize=(W, H), dpi=dpi)
-    ax = fig.add_axes([0.04, 0.06, 0.70, 0.88])
-    side = fig.add_axes([0.76, 0.06, 0.22, 0.88])
-    side.axis("off")
-    side.set_xlim(0, 1)
-    side.set_ylim(0, 1)
-    side.set_autoscale_on(False)
+    # sheet: border, map frame on top, information strip along the bottom
+    M, STRIP = 0.02, 0.21
+    ax = fig.add_axes([M + 0.035, M + STRIP + 0.035, 1 - 2 * M - 0.05, 1 - 2 * M - STRIP - 0.05])
+    def panel(x, w):
+        a_ = fig.add_axes([x, M, w, STRIP])
+        a_.set_xlim(0, 1)
+        a_.set_ylim(0, 1)
+        a_.set_xticks([])
+        a_.set_yticks([])
+        a_.set_autoscale_on(False)
+        for sp in a_.spines.values():
+            sp.set_linewidth(1.0)
+        return a_
+    inner = 1 - 2 * M
+    leg_ax = panel(M, inner * 0.30)                      # bottom-left: legend
+    mid_ax = panel(M + inner * 0.30, inner * 0.30)       # centre: CRS, scale, notes
+    tb_ax = panel(M + inner * 0.60, inner * 0.40)        # bottom-right: title block
+    fig.add_artist(Rectangle((M, M), inner, inner, fill=False, lw=1.6, transform=fig.transFigure))
     ext = grid.extent if grid is not None else ortho_extent
     if ortho is not None:
         ax.imshow(ortho, extent=ortho_extent, zorder=0)
@@ -94,63 +108,101 @@ def render_plan(path, grid: S.Grid | None = None, contours=None, ortho=None, ort
         lbl.set_rotation(90)
     ax.set_xlabel("Easting (m)", fontsize=7)
     ax.set_ylabel("Northing (m)", fontsize=7)
-    # north arrow
-    ax.add_patch(FancyArrow(0.95, 0.88, 0, 0.07, width=0.008, transform=ax.transAxes, color="k", zorder=10))
-    ax.text(0.95, 0.965, "N", transform=ax.transAxes, ha="center", fontsize=10, weight="bold", zorder=10)
-    # scale bar
-    if ext is not None:
-        span = ext[1] - ext[0]
-        bar = 10 ** np.floor(np.log10(span / 4))
-        bar *= 5 if span / 4 / bar >= 5 else (2 if span / 4 / bar >= 2 else 1)
-        x0, y0 = ext[0] + span * 0.04, ext[2] + (ext[3] - ext[2]) * 0.04
-        for i in range(4):
-            ax.add_patch(Rectangle((x0 + i * bar / 4, y0), bar / 4, span * 0.008, fc="k" if i % 2 == 0 else "w", ec="k", lw=0.5, zorder=10))
-        ax.text(x0, y0 + span * 0.012, "0", fontsize=6, zorder=10)
-        ax.text(x0 + bar, y0 + span * 0.012, f"{bar:g} m", fontsize=6, zorder=10)
-        scale = nice_scale(span, W * 25.4 * 0.70)
-    else:
-        scale = 0
-    # title block
+    ax.apply_aspect()
+    pos = ax.get_position()
+    # north arrow: top-right corner of the map frame (grid north)
+    na = fig.add_axes([pos.x1 - 0.055, pos.y1 - 0.11, 0.045, 0.10])
+    na.axis("off")
+    na.set_xlim(-1, 1)
+    na.set_ylim(-1, 1.4)
+    na.add_patch(plt.Polygon([[0, 1], [-0.45, -0.7], [0, -0.3]], fc="k", ec="k", lw=0.8))
+    na.add_patch(plt.Polygon([[0, 1], [0.45, -0.7], [0, -0.3]], fc="w", ec="k", lw=0.8))
+    na.text(0, 1.08, "N", ha="center", va="bottom", fontsize=12, weight="bold")
+    na.patch.set_alpha(0)
+    # scale
     from .crs import describe
     crs_d = describe(info.crs or (grid.crs if grid is not None else "EPSG:20935"))
-    y = 0.98
-    def line(txt, size=8, bold=False, gap=0.03):
-        nonlocal y
-        side.text(0, y, txt, fontsize=size, weight="bold" if bold else "normal", va="top", wrap=True, transform=side.transAxes)
-        y -= gap
-    line("MapsDrone Suite", 13, True, 0.04)
-    line(info.title, 11, True, 0.04)
-    for k, v in (("Mine", info.mine), ("Area", info.area), ("Surveyor", info.surveyor), ("Checked", info.checked_by),
-                 ("Date", info.date), ("Drawing", info.drawing_no), ("Revision", info.revision)):
-        if v:
-            line(f"{k}: {v}")
-    y -= 0.01
-    line("Coordinate reference system", 8, True)
-    line(crs_d["name"], 7, gap=0.025)
-    line(f"Datum: {crs_d['datum']}", 7, gap=0.025)
-    line(f"Ellipsoid: {crs_d['ellipsoid']}", 7, gap=0.025)
-    line(f"Projection: {crs_d['projection']}", 7, gap=0.025)
-    if scale:
-        line(f"Scale 1:{scale:,} ({paper})", 8, True)
+    scale = 0
+    bar = 0.0
+    if ext is not None:
+        span = ext[1] - ext[0]
+        scale = nice_scale(span, W * 25.4 * pos.width)
+        bar = 10 ** np.floor(np.log10(span / 4))
+        bar *= 5 if span / 4 / bar >= 5 else (2 if span / 4 / bar >= 2 else 1)
+
+    def txt(a_, x, y, t, size=7, bold=False, **kw):
+        a_.text(x, y, t, fontsize=size, weight="bold" if bold else "normal", va="top", transform=a_.transAxes, **kw)
+
+    # ---- legend (bottom-left)
+    txt(leg_ax, 0.04, 0.95, "LEGEND", 9, True)
+    items = [("line", "Index contour", "#7a3b0c", "-", 1.2), ("line", "Intermediate contour", "#c07a3c", "-", 0.6)]
+    present = set((features or {}).keys())
+    for key, lbl, col, ls in (("crest", "Crest", "#d00000", "-"), ("toe", "Toe", "#0050d0", "--"), ("boundary", "Boundary", "#000000", "-"),
+                              ("road", "Road", "#555555", "-"), ("water", "Water", "#0077be", "-"), ("stockpile", "Stockpile", "#8b008b", "-")):
+        if key in present or key in ("crest", "toe", "boundary"):
+            items.append(("line", lbl, col, ls, 1.0))
+    if gcps is not None:
+        items.append(("mark", "Ground control point", "#e00000", "^", 6))
+        if any(p.is_check for p in gcps.points):
+            items.append(("mark", "Check point", "#00a000", "^", 6))
+    ncol = 2 if len(items) > 6 else 1
+    rows = int(np.ceil(len(items) / ncol))
+    dy = min(0.11, 0.78 / max(rows, 1))
+    for i, (kind, lbl, col, sty, size) in enumerate(items):
+        cx = 0.04 + (i // rows) * 0.5
+        cy = 0.80 - (i % rows) * dy
+        if kind == "line":
+            leg_ax.plot([cx, cx + 0.10], [cy - 0.03, cy - 0.03], color=col, ls=sty, lw=size, transform=leg_ax.transAxes)
+        else:
+            leg_ax.plot([cx + 0.05], [cy - 0.03], marker=sty, color=col, mec="k", ms=size, transform=leg_ax.transAxes)
+        txt(leg_ax, cx + 0.13, cy, lbl, 6.5)
+
+    # ---- centre panel: CRS, scale bar, notes
+    txt(mid_ax, 0.04, 0.95, "COORDINATE REFERENCE SYSTEM", 7.5, True)
+    yy = 0.83
+    for t in (crs_d["name"], f"Datum: {crs_d['datum']}", f"Ellipsoid: {crs_d['ellipsoid']}", f"Projection: {crs_d['projection']}",
+              "Heights: metres above datum"):
+        txt(mid_ax, 0.04, yy, t, 6.2)
+        yy -= 0.085
     if contours is not None:
-        line(f"Contour interval {contours.interval:g} m, index every {contours.major_every}", 7, gap=0.025)
+        txt(mid_ax, 0.04, yy, f"Contour interval {contours.interval:g} m, index every {contours.major_every}", 6.2)
+        yy -= 0.085
     if grid is not None:
         st = grid.stats()
-        line(f"Surface: {grid.meta.get('method', grid.name)}, cell {grid.cell:g} m", 7, gap=0.025)
-        line(f"Elevation range {st.get('min', 0):.2f} - {st.get('max', 0):.2f} m", 7, gap=0.025)
-    y -= 0.01
-    line("Legend", 8, True)
-    for lbl, col, ls in (("Index contour", "#7a3b0c", "-"), ("Intermediate contour", "#c07a3c", "-"), ("Crest", "#d00000", "-"),
-                         ("Toe", "#0050d0", "--"), ("Boundary", "#000", "-")):
-        side.plot([0, 0.12], [y - 0.008, y - 0.008], color=col, ls=ls, transform=side.transAxes)
-        side.text(0.16, y, lbl, fontsize=7, va="top", transform=side.transAxes)
-        y -= 0.025
-    side.plot([0.04], [y - 0.008], marker="^", color="#e00", mec="k", transform=side.transAxes)
-    side.text(0.16, y, "Ground control point", fontsize=7, va="top", transform=side.transAxes)
-    y -= 0.025
-    for n in info.notes:
-        line(n, 6, gap=0.022)
-    side.add_patch(Rectangle((-0.03, 0), 1.03, 1, fill=False, lw=1.2, transform=side.transAxes))
+        txt(mid_ax, 0.04, yy, f"Surface: {grid.meta.get('method', grid.name)}, cell {grid.cell:g} m; "
+                              f"Z {st.get('min', 0):.2f} to {st.get('max', 0):.2f} m", 6.2)
+        yy -= 0.085
+    for n in info.notes[:2]:
+        txt(mid_ax, 0.04, yy, n, 5.8)
+        yy -= 0.075
+    if bar:
+        # graphic scale bar drawn at true sheet scale
+        bw = bar / (ext[1] - ext[0]) * pos.width / (inner * 0.30)
+        bw = min(bw, 0.8)
+        for i in range(4):
+            mid_ax.add_patch(Rectangle((0.06 + i * bw / 4, 0.07), bw / 4, 0.045, fc="k" if i % 2 == 0 else "w", ec="k", lw=0.5,
+                                       transform=mid_ax.transAxes))
+        mid_ax.text(0.06, 0.13, "0", fontsize=6, ha="center", transform=mid_ax.transAxes)
+        mid_ax.text(0.06 + bw, 0.13, f"{bar:g} m", fontsize=6, ha="center", transform=mid_ax.transAxes)
+
+    # ---- title block (bottom-right)
+    tb_ax.axhline(0.70, color="k", lw=0.8)
+    tb_ax.axhline(0.22, color="k", lw=0.8)
+    tb_ax.axvline(0.5, ymin=0.22, ymax=0.70, color="k", lw=0.6)
+    txt(tb_ax, 0.03, 0.95, "MapsDrone Suite", 8, True, color="#1f4e79")
+    txt(tb_ax, 0.03, 0.85, info.title, 12, True)
+    txt(tb_ax, 0.97, 0.95, info.mine or "", 8, True, ha="right")
+    fields_l = [("Mine", info.mine), ("Area", info.area), ("Surveyed by", info.surveyor), ("Checked by", info.checked_by)]
+    fields_r = [("Date", info.date), ("Drawing no.", info.drawing_no), ("Revision", info.revision),
+                ("Scale", f"1:{scale:,} ({paper})" if scale else "")]
+    for col_x, flds in ((0.03, fields_l), (0.53, fields_r)):
+        yy = 0.64
+        for k, v in flds:
+            txt(tb_ax, col_x, yy, f"{k}:", 6.2, True)
+            txt(tb_ax, col_x + 0.17, yy, str(v or "-"), 6.5)
+            yy -= 0.105
+    txt(tb_ax, 0.03, 0.17, f"Coordinates: {crs_d['name']}", 6)
+    txt(tb_ax, 0.03, 0.09, "All dimensions in metres. Do not scale from reproductions.", 5.6, color="#444")
     fig.savefig(path, dpi=dpi)
     plt.close(fig)
     return path

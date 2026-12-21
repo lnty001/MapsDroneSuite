@@ -1,26 +1,17 @@
-"""Drone photogrammetry: image metadata, processing with OpenDroneMap, quick orthomosaic,
-automatic georeferencing and accuracy optimisation of the final products.
+"""Drone photogrammetry front end: image metadata (EXIF/XMP), GCP target detection,
+full processing with MapsDrone's built-in engine (mapsdrone.sfm) and a quick field mosaic.
 
-Full Structure-from-Motion / Multi-View-Stereo (dense point cloud, DSM, DTM, true
-orthophoto, textured mesh) is delegated to **OpenDroneMap** (ODM), the leading
-open-source photogrammetry engine. MapsDrone builds the ODM job (camera, GCPs,
-CRS, resolution, quality), runs it through Docker or a NodeODM server, selects the
-CUDA image automatically when an NVIDIA GPU is detected, and post-processes the
-outputs (volumes, contours, accuracy report).
-
-A built-in quick mosaic (no ODM needed) is provided for fast field checks.
+Full Structure-from-Motion, bundle adjustment with GNSS/RTK and GCPs, lens
+self-calibration, dense matching, DSM/DTM and true orthophoto generation are all
+implemented inside MapsDrone; no external photogrammetry program is called.
 """
 from __future__ import annotations
 
-import json
-import shutil
-import subprocess
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from . import gpu
 
 IMAGE_EXT = {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".dng"}
 
@@ -99,7 +90,9 @@ def read_image_info(path) -> ImageInfo:
             m = re.search(rf'{tag}\s*=\s*"([-+0-9.]+)"', x) or re.search(rf"<[^>]*{tag}>([-+0-9.]+)<", x)
             return float(m.group(1)) if m else None
         info.rel_alt = grab("RelativeAltitude")
-        info.yaw = grab("GimbalYawDegree") or grab("FlightYawDegree")
+        info.yaw = grab("GimbalYawDegree")
+        if info.yaw is None:
+            info.yaw = grab("FlightYawDegree")
         info.pitch = grab("GimbalPitchDegree")
         m = re.search(r'RtkFlag\s*=\s*"(\d+)"', x)
         if m:
@@ -153,7 +146,7 @@ def find_aruco_targets(image_path, dictionary="DICT_4X4_50"):
     """Detect ArUco GCP targets in an image. Returns [(marker_id, px, py)] (centre pixel).
 
     Printing GCP mats as ArUco markers lets MapsDrone tag GCPs in all photos
-    automatically; ODM also reads these image observations."""
+    automatically."""
     import cv2
     img = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
     if img is None:
@@ -191,7 +184,7 @@ def find_cross_targets(image_path, min_area=50, max_area=20000):
 def tag_gcps_in_images(images: list[ImageInfo], gcps, crs, search_radius_px=None):
     """Automatic GCP image tagging: project each GCP into each geotagged nadir image using
     EXIF position/yaw/GSD, then snap to the nearest detected target. Returns image observations
-    attached to each GCP (used to write the ODM gcp_list.txt)."""
+    attached to each GCP (exportable as a gcp_list.txt)."""
     from .crs import transform
     tagged = 0
     for im in images:
@@ -225,134 +218,29 @@ def tag_gcps_in_images(images: list[ImageInfo], gcps, crs, search_radius_px=None
     return tagged
 
 
-# ------------------------------------------------------------------ OpenDroneMap
-@dataclass
-class ODMOptions:
-    quality: str = "high"            # ultra|high|medium|low|lowest  (pc-quality / feature-quality)
-    orthophoto_resolution_cm: float = 2.0
-    dem_resolution_cm: float = 5.0
-    dsm: bool = True
-    dtm: bool = True
-    dem_gapfill_steps: int = 3
-    use_3dmesh: bool = False
-    fast_orthophoto: bool = False
-    matcher_neighbors: int = 0
-    auto_boundary: bool = True
-    gcp_file: str | None = None
-    crs: str = "EPSG:20935"
-    smrf_slope: float = 0.15         # raise for steep pit walls
-    gpu: str = "auto"                # auto|on|off
-    extra: dict = field(default_factory=dict)
-
-    def args(self) -> list[str]:
-        a = ["--pc-quality", self.quality, "--feature-quality", self.quality,
-             "--orthophoto-resolution", str(self.orthophoto_resolution_cm),
-             "--dem-resolution", str(self.dem_resolution_cm),
-             "--dem-gapfill-steps", str(self.dem_gapfill_steps),
-             "--smrf-slope", str(self.smrf_slope), "--pc-las", "--cog", "--build-overviews"]
-        if self.dsm:
-            a.append("--dsm")
-        if self.dtm:
-            a.append("--dtm")
-        if self.use_3dmesh:
-            a.append("--use-3dmesh")
-        if self.fast_orthophoto:
-            a.append("--fast-orthophoto")
-        if self.auto_boundary:
-            a.append("--auto-boundary")
-        if self.matcher_neighbors:
-            a += ["--matcher-neighbors", str(self.matcher_neighbors)]
-        if self.gcp_file:
-            a += ["--gcp", "/datasets/project/gcp_list.txt"]
-        for k, v in self.extra.items():
-            a += [f"--{k}"] + ([] if v is True else [str(v)])
-        return a
+# ------------------------------------------------------------------ full processing
+def process_images(images_dir, out_dir, opts=None, gcps=None, log=print, progress=None):
+    """Full photogrammetry with MapsDrone's own engine (mapsdrone.sfm): raw drone images ->
+    dense point cloud, DSM, DTM and true orthophoto. See mapsdrone.sfm.pipeline."""
+    from ..sfm import run_pipeline
+    return run_pipeline(images_dir, out_dir, opts, gcps, log=log, progress=progress)
 
 
-def odm_available() -> dict:
-    return {"docker": shutil.which("docker") is not None, "gpu": gpu.odm_gpu_flag()}
+def product_paths(out_dir) -> dict:
+    """Products written by process_images in out_dir."""
+    p = Path(out_dir)
+    names = {"orthophoto": "orthophoto.tif", "dsm": "dsm.tif", "dtm": "dtm.tif", "point_cloud": "point_cloud.laz",
+             "sparse_cloud": "sparse_cloud.laz", "cameras": "cameras.json", "report": "processing_report.json"}
+    return {k: str(p / v) for k, v in names.items() if (p / v).exists()}
 
 
-def odm_command(images_dir, project_dir, opts: ODMOptions) -> list[str]:
-    """Docker command for ODM. The ':gpu' image (CUDA SIFT, OpenMVS) is used when an NVIDIA GPU is present."""
-    project_dir = Path(project_dir).resolve()
-    use_gpu = opts.gpu == "on" or (opts.gpu == "auto" and gpu.odm_gpu_flag())
-    image = "opendronemap/odm:gpu" if use_gpu else "opendronemap/odm"
-    cmd = ["docker", "run", "--rm"]
-    if use_gpu:
-        cmd += ["--gpus", "all"]
-    cmd += ["-v", f"{project_dir}:/datasets/project", image, "--project-path", "/datasets", "project"] + opts.args()
-    return cmd
-
-
-def prepare_odm_project(images_dir, project_dir, opts: ODMOptions, gcps=None):
-    project_dir = Path(project_dir)
-    img_dst = project_dir / "images"
-    img_dst.mkdir(parents=True, exist_ok=True)
-    for p in Path(images_dir).iterdir():
-        if p.suffix.lower() in IMAGE_EXT and not (img_dst / p.name).exists():
-            try:
-                (img_dst / p.name).symlink_to(p.resolve())
-            except OSError:
-                shutil.copy2(p, img_dst / p.name)
-    if gcps is not None and any(pt.image_obs for pt in gcps.points):
-        from .gcp import write_odm_gcp_list
-        write_odm_gcp_list(gcps, project_dir / "gcp_list.txt")
-        opts.gcp_file = str(project_dir / "gcp_list.txt")
-    (project_dir / "mapsdrone_job.json").write_text(json.dumps(asdict(opts), indent=2))
-    return project_dir
-
-
-def run_odm(images_dir, project_dir, opts: ODMOptions, gcps=None, log=print):
-    """Run ODM via Docker and return the paths of the products."""
-    prepare_odm_project(images_dir, project_dir, opts, gcps)
-    if not shutil.which("docker"):
-        raise RuntimeError("Docker is not installed. Install Docker Desktop (or use a NodeODM server) to run full photogrammetry.")
-    cmd = odm_command(images_dir, project_dir, opts)
-    log("Running: " + " ".join(cmd))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    for line in proc.stdout:
-        log(line.rstrip())
-    if proc.wait() != 0:
-        raise RuntimeError("ODM failed; see log")
-    return odm_products(project_dir)
-
-
-def run_nodeodm(images_dir, opts: ODMOptions, host="localhost", port=3000, out_dir="odm_out", log=print):
-    """Process on a NodeODM / WebODM server (local or a GPU workstation on the mine network)."""
-    from pyodm import Node  # type: ignore
-    node = Node(host, port)
-    files = [str(p) for p in Path(images_dir).iterdir() if p.suffix.lower() in IMAGE_EXT]
-    if opts.gcp_file:
-        files.append(opts.gcp_file)
-    o = {"pc-quality": opts.quality, "orthophoto-resolution": opts.orthophoto_resolution_cm,
-         "dem-resolution": opts.dem_resolution_cm, "dsm": opts.dsm, "dtm": opts.dtm, "auto-boundary": opts.auto_boundary}
-    task = node.create_task(files, o)
-    task.wait_for_completion(status_callback=lambda i: log(f"NodeODM: {i.status} {i.progress:.0f}%"))
-    task.download_assets(out_dir)
-    return odm_products(out_dir)
-
-
-def odm_products(project_dir) -> dict:
-    p = Path(project_dir)
-    cands = {
-        "orthophoto": ["odm_orthophoto/odm_orthophoto.tif"],
-        "dsm": ["odm_dem/dsm.tif"],
-        "dtm": ["odm_dem/dtm.tif"],
-        "point_cloud": ["odm_georeferencing/odm_georeferenced_model.laz", "odm_georeferencing/odm_georeferenced_model.las"],
-        "mesh": ["odm_texturing/odm_textured_model_geo.obj"],
-        "report": ["odm_report/report.pdf"],
-    }
-    return {k: str(p / v) for k, vs in cands.items() for v in vs if (p / v).exists()}
-
-
-# ------------------------------------------------------------------ quick mosaic (no ODM)
+# ------------------------------------------------------------------ quick mosaic
 def quick_orthomosaic(images: list[ImageInfo], out_path, crs="EPSG:20935", gsd_m=None, max_images=400, log=print):
     """Fast georeferenced mosaic from nadir images using EXIF position, yaw and GSD.
 
     Each image is placed with a similarity transform (scale from GSD, rotation from yaw,
     translation from GNSS), then refined pairwise with feature matching. Suitable for
-    progress checks and planning, not for measurement (use ODM for survey-grade products)."""
+    progress checks and planning, not for measurement (use process_images for survey-grade products)."""
     import cv2
     import rasterio
     from rasterio.transform import from_origin

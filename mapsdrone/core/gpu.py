@@ -163,9 +163,3 @@ def batched_solve(A, b):
         bt = torch.as_tensor(b, dtype=dtype, device=dev)
         return torch.linalg.solve(At, bt).cpu().numpy().astype(np.float64)
     return np.linalg.solve(A, b)
-
-
-def odm_gpu_flag() -> bool:
-    """True when OpenDroneMap should use its GPU docker image (CUDA feature extraction)."""
-    info = detect()
-    return info.available and info.vendor == "NVIDIA" or any(d.get("vendor") == "NVIDIA" for d in info.devices)

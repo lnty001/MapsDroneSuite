@@ -18,17 +18,42 @@ open pits, mine infrastructure, buildings, underground tunnels and geological ex
 | Area | What it does |
 |---|---|
 | **Coordinate systems** | Every EPSG / ESRI system worldwide (PROJ database). Presets for Zimbabwe and southern Africa: **Arc 1950 / UTM 35S (EPSG:20935)** and **Arc 1950 / UTM 36S (EPSG:20936)** on the **Clarke 1880 (Arc)** ellipsoid, WGS 84 UTM 35S/36S, Cape, Hartebeesthoek94. Datum shifts WGS 84 ↔ Arc 1950 use the best PROJ transformation available. |
-| **GCP import** | Reads CSV / TXT / XYZ / Excel / ODM gcp_list. **Auto-detects** Name, Easting, Northing, Elevation, X / Y / Z, Lat / Lon and check-point columns from headers *or* from coordinate magnitudes. Handles the southern African **Y = Easting, X = Northing** convention, comma decimals, missing headers. Warns about duplicates, collinear or too few GCPs. |
+| **GCP import** | Reads CSV / TXT / XYZ / Excel / gcp_list.txt. **Auto-detects** Name, Easting, Northing, Elevation, X / Y / Z, Lat / Lon and check-point columns from headers *or* from coordinate magnitudes. Handles the southern African **Y = Easting, X = Northing** convention, comma decimals, missing headers. Warns about duplicates, collinear or too few GCPs. |
 | **Georeferencing** | Least-squares 2D Helmert, affine, 2nd/3rd-order polynomial, thin-plate spline and **7-parameter 3D Helmert**, with automatic blunder rejection. **Automatic georeferencing** by SIFT feature matching + RANSAC against a reference orthophoto. **Accuracy optimisation** of point clouds and rasters to GCPs, with leave-one-out model selection. Automatic GCP target detection in photos (ArUco and square/cross mats). |
-| **Photogrammetry** | Reads drone EXIF/XMP (GNSS, RTK fix status, gimbal, GSD). Full processing (dense **point cloud, DSM, DTM, orthophoto, 3D mesh**) through **OpenDroneMap** via Docker or a NodeODM server, automatically using the CUDA image when an NVIDIA GPU is present. Built-in quick mosaic for field checks. |
+| **Photogrammetry (built-in engine)** | Processes **raw images from any drone** (DJI, Autel, senseFly, Wingtra, Sony/Phase One payloads, any camera with EXIF) into a **dense coloured point cloud (LAZ), DSM, DTM and true orthophoto**, entirely inside MapsDrone. No OpenDroneMap, Docker or other external photogrammetry program. See [Photogrammetry engine](#photogrammetry-engine). Also: EXIF/XMP reader (GNSS, RTK fix status, gimbal, GSD) and a quick mosaic for field checks. |
 | **LiDAR & scanners** | LAS/LAZ 1.0-1.4, PLY, E57, XYZ. Statistical noise removal, voxel thinning, **SMRF ground classification** (ASPRS class 2), DSM / DTM, **ICP scan registration**, cloud-to-cloud change, **tunnel profiles with overbreak / underbreak**. |
 | **Surfaces** | **TIN** (linear and Clough-Tocher cubic), **IDW**, **ordinary kriging** with automatic variogram fitting (spherical / exponential / gaussian / linear). **Breaklines** honoured by every method. Despike, NaN-aware smoothing, gap filling, slope, hillshade. GeoTIFF (COG-ready) and ESRI ASCII export. |
 | **Contours** | From any surface (TIN, IDW, kriging, breaklines). Index / intermediate contours. **Cleaning and smoothing:** spike and pit removal, fragment and tiny-ring removal, spike-vertex removal, Douglas-Peucker, Chaikin or Gaussian smoothing. **Guaranteed no crossing contours**: smoothing is backed off automatically wherever it would make two lines cross, and every set is QC-checked (crossings = 0). DXF (with labels and layers) and GeoJSON export. |
 | **Volumes** | **Exact TIN prism** method (triangles split along the base so cut and fill are exact), **grid Simpson** and **grid average** methods computed side by side as a cross-check, **average end area** and **prismoidal** from cross sections. Bases: triangulated toe, best-fit plane, mean toe, lowest point, fixed level, or another surface. Cut/fill between two surveys, **auto-detection of stockpiles**, **elevation-area-capacity curves** for dams, TSFs and reservoirs, tonnage with density and swell factor. |
-| **Vectorisation & plans** | Crest and toe lines from slope breaks, stockpile footprints, spot heights, orthophoto classes (water, vegetation, roads). **Surface plan sheets** A4-A0 with coordinate grid, north arrow, scale bar, legend and title block. All layers to **DXF** (AutoCAD / Surpac / Datamine / Vulcan import). |
+| **Vectorisation & plans** | Crest and toe lines from slope breaks, stockpile footprints, spot heights, orthophoto classes (water, vegetation, roads). **Surface plan sheets** A4-A0 with coordinate grid, north arrow (top right), legend (bottom left), title block (bottom right), CRS panel and scale bar, following international drafting practice. All layers to **DXF** (AutoCAD / Surpac / Datamine / Vulcan import). |
 | **Report** | PDF report: CRS and geodetic parameters (ISO 19111), acquisition, GCP residuals and accuracy to **ASPRS Positional Accuracy Standards Ed. 2 (2023)** and **NSSDA 95%** (FGDC-STD-007.3-1998), surfaces and kriging variogram, contour QC, volumes with method comparison and uncertainty, standards list and sign-off. |
 | **GPU** | Detects the installed GPU at start-up (NVIDIA via CuPy or PyTorch, AMD ROCm, Apple MPS, Intel XPU; OpenCL and nvidia-smi probing) and runs IDW, kriging and other heavy array work on it. Falls back to multi-threaded CPU. The status bar shows the active device. |
 | **Interface** | Office-style ribbon (Home, Photogrammetry, LiDAR & Scans, Surfaces, Contours, Volumes, Georeference, Vectorise & Plans, Reports, View), layer tree, properties, results table, log. Two high-contrast themes (**Midnight Mine** dark and **Daylight Survey** light), WCAG AA or better. All heavy jobs run in the background. |
+
+## Photogrammetry engine
+
+MapsDrone has its own photogrammetry engine (`mapsdrone/sfm`). Every processing step is MapsDrone code; general
+numerical libraries (NumPy, SciPy, OpenCV image functions, optional CuPy/PyTorch for the GPU) are used inside it the
+same way any engineering program uses maths libraries.
+
+| Step | Method |
+|---|---|
+| Images and cameras | EXIF/XMP GNSS, RTK fix flag, gimbal yaw/pitch; camera database (DJI, Autel, Sony, Phase One...) for sensor size; one camera model per body/lens/size |
+| Features | RootSIFT, up to 12,000 per image with CLAHE contrast boost; GPU mutual nearest-neighbour ratio matching (CuPy/PyTorch) or FLANN on CPU; pairs chosen from GNSS neighbours |
+| Geometry | Essential-matrix verification (MAGSAC), feature tracks by union-find |
+| Structure from motion | **Global SfM** (robust chordal rotation averaging + GNSS positions) for geotagged flights; incremental SfM (PnP + triangulation) for flights without GNSS |
+| Bundle adjustment | MapsDrone's own Levenberg-Marquardt adjuster with analytic Jacobians, Schur complement, Huber robust weights, GNSS/RTK camera priors and GCP constraints |
+| Lens calibration | Self-calibration of focal length, principal point, radial k1 k2 (k3) and tangential p1 p2, staged to avoid drift |
+| GCPs | GCP targets located automatically in every image; control points constrain the adjustment, check points are withheld and reported to ASPRS 2023 |
+| Dense matching | Multi-view plane-sweep NCC, coarse-to-fine, sub-pixel refinement, GPU when present |
+| Products | Coloured, classified LAZ point cloud; DSM GeoTIFF; DTM (SMRF ground filter + TIN); **true orthophoto** with z-buffer visibility, exposure balancing and seam feathering (RGBA GeoTIFF); sparse cloud; camera report; processing report (JSON) |
+
+Quality presets: *ultra* (full resolution), *high* (half), *medium* (quarter), *low* (eighth) image scale for dense matching.
+
+**Tested on a simulated RTK survey** (`mapsdrone simulate`, 18 images, known terrain, lens distortion k1 = -0.06):
+all images registered, reprojection 0.33 px, self-calibrated k1 = -0.060, GNSS camera residuals 2.6 / 2.7 / 5.3 cm (E/N/Z),
+independent check points **RMSE_H 1.2 cm, RMSE_V 0.6 cm**, DSM median bias 3.5 cm at 6 cm GSD
+(`tests/test_sfm.py`).
 
 ## Volume accuracy
 
@@ -56,7 +81,7 @@ pip install cupy-cuda12x          # optional, NVIDIA GPU acceleration
 python -m mapsdrone               # GUI
 ```
 
-**Full photogrammetry** needs [Docker Desktop](https://www.docker.com/products/docker-desktop/) (MapsDrone pulls `opendronemap/odm`, or `opendronemap/odm:gpu` on NVIDIA machines) or a NodeODM / WebODM server on your network (`pip install pyodm`).
+**Full photogrammetry** runs in MapsDrone itself; nothing else to install. On NVIDIA machines install CuPy (above) or PyTorch with CUDA and feature matching and dense matching run on the GPU.
 
 **Standalone Windows app:** `pip install pyinstaller && pyinstaller mapsdrone.spec`, or run the *CI* workflow manually on GitHub and download the `MapsDroneSuite-windows` artifact.
 
@@ -72,14 +97,15 @@ mapsdrone contours dtm.tif --interval 1 --smooth 1.5 -o contours.dxf
 mapsdrone volume dsm.tif --toe toe.csv --base triangulated --density 1.8
 mapsdrone volume this_month.tif --base-dem last_month.tif
 mapsdrone lidar scan.laz --denoise --ground --slope 0.5 -o classified.laz
-mapsdrone odm images/ odm_project/ --quality high --gcp gcp_list.txt
+mapsdrone process images/ out/ --quality high --gcp control.csv --crs EPSG:20935
+mapsdrone simulate sim/ && mapsdrone process sim/images sim/out --gcp sim/gcps.csv   # self-test on synthetic survey
 ```
 
 ## Typical workflows
 
 **Monthly stockpile survey (drone photogrammetry)**
 1. Home ▸ *GCPs* (choose Arc 1950 / UTM 35S or 36S in the CRS box first).
-2. Photogrammetry ▸ *Scan images* ▸ *Auto-tag GCPs* ▸ *Process full* (or *Load results* from an existing ODM/WebODM job).
+2. Photogrammetry ▸ *Scan images* ▸ *Process images* (GCP targets are found in the photos automatically; check points are reported separately).
 3. Georeference ▸ *GCP adjust* to check the accuracy; *Optimise cloud* if needed.
 4. Volumes ▸ *Auto-detect piles* or *Stockpile* with a toe polygon; enter density for tonnes.
 5. Contours ▸ *Contours*; Vectorise & Plans ▸ *Surface plan*; Reports ▸ *Survey report*.
@@ -100,7 +126,8 @@ mapsdrone/
   core/crs.py            coordinate systems, Arc 1950 presets, transformations
   core/gcp.py            GCP import with automatic column detection
   core/georef.py         Helmert/affine/polynomial/TPS, blunder rejection, ASPRS/NSSDA statistics, auto georeferencing
-  core/photogrammetry.py EXIF/XMP, GSD, ODM/NodeODM, quick mosaic, GCP target detection, product optimisation
+  core/photogrammetry.py EXIF/XMP, GSD, quick mosaic, GCP target detection
+  sfm/                   built-in photogrammetry engine (features, SfM, bundle adjustment, dense DSM, true ortho)
   core/lidar.py          LAS/LAZ/PLY/E57, denoise, thin, SMRF ground, ICP, tunnel profiles
   core/surface.py        TIN, IDW, kriging, breaklines, DEM/DSM/DTM, despike, smoothing, GeoTIFF
   core/contours.py       contour tracing, cleaning, topology-safe smoothing, DXF/GeoJSON
@@ -123,4 +150,4 @@ adjustment and reported separately. LiDAR point density is compared to the USGS 
 
 ## Licence
 
-MIT. OpenDroneMap is a separate project (AGPL-3.0) run as an external program.
+MIT.
