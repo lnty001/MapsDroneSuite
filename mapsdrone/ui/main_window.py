@@ -1,0 +1,1200 @@
+"""MapsDrone Suite main window: ribbon, layers, map view, results, log."""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+                               QPlainTextEdit, QProgressBar, QTableWidget, QTableWidgetItem, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
+
+from .. import APP_NAME, __version__
+from ..core import crs as CRSmod
+from ..core import gpu
+from ..core.project import Project
+from .icons import PALETTE as C
+from .theme import THEMES, stylesheet
+from .widgets import MapCanvas, ParamDialog, Ribbon, Worker
+
+POINT_FILTER = "Point data (*.las *.laz *.ply *.e57 *.xyz *.txt *.csv *.pts);;All files (*)"
+RASTER_FILTER = "GeoTIFF (*.tif *.tiff);;All files (*)"
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, theme="Midnight Mine"):
+        super().__init__()
+        self.theme_name = theme
+        self.project = Project()
+        self.pool = QThreadPool.globalInstance()
+        self.results = []
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        self.resize(1500, 920)
+        self._build_ui()
+        self.apply_theme(theme)
+        self.gpu_info = gpu.detect()
+        self._update_gpu_badge()
+        self.log(f"{APP_NAME} {__version__} ready. Compute device: {self.gpu_info.summary()}")
+        for n in self.gpu_info.notes:
+            self.log("  " + n)
+
+    # ================================================================ layout
+    def _build_ui(self):
+        central = QWidget()
+        v = QVBoxLayout(central)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        title = QWidget()
+        title.setObjectName("TitleBar")
+        th = QHBoxLayout(title)
+        th.setContentsMargins(14, 6, 14, 2)
+        t1 = QLabel("◆ MapsDrone Suite")
+        t1.setObjectName("AppTitle")
+        t2 = QLabel("Mine survey processing · Drone photogrammetry · LiDAR · Scanners")
+        t2.setObjectName("AppSubtitle")
+        th.addWidget(t1)
+        th.addSpacing(16)
+        th.addWidget(t2)
+        th.addStretch(1)
+        th.addWidget(QLabel("CRS"))
+        self.crs_box = QComboBox()
+        self.crs_box.setMinimumWidth(330)
+        for p in CRSmod.PRESETS:
+            self.crs_box.addItem(f"{p.code}  {p.label}", p.code)
+        self.crs_box.addItem("Search worldwide EPSG…", "__search__")
+        self.crs_box.currentIndexChanged.connect(self._crs_changed)
+        th.addWidget(self.crs_box)
+        v.addWidget(title)
+        self.ribbon = Ribbon()
+        v.addWidget(self.ribbon)
+        self._build_ribbon()
+        self.map = MapCanvas(THEMES[self.theme_name])
+        self.map.cursor_moved.connect(self._cursor)
+        v.addWidget(self.map, 1)
+        self.setCentralWidget(central)
+
+        # docks
+        self.layers = QTreeWidget()
+        self.layers.setHeaderLabels(["Layer", "Type"])
+        self.layers.setColumnWidth(0, 170)
+        self.layers.setMinimumWidth(270)
+        self.layers.itemChanged.connect(lambda *_: self.redraw())
+        self.layers.itemSelectionChanged.connect(self._layer_selected)
+        self._dock("Layers", self.layers, Qt.LeftDockWidgetArea)
+        self.props = QTableWidget(0, 2)
+        self.props.setHorizontalHeaderLabels(["Property", "Value"])
+        self.props.horizontalHeader().setStretchLastSection(True)
+        self.props.verticalHeader().hide()
+        self._dock("Properties", self.props, Qt.LeftDockWidgetArea)
+        self.table = QTableWidget()
+        self.table.setAlternatingRowColors(True)
+        self._dock("Results", self.table, Qt.BottomDockWidgetArea)
+        self.console = QPlainTextEdit()
+        self.console.setReadOnly(True)
+        self._dock("Log", self.console, Qt.BottomDockWidgetArea)
+
+        sb = self.statusBar()
+        self.coord_lbl = QLabel("E —  N —  Z —")
+        self.progress = QProgressBar()
+        self.progress.setMaximumWidth(220)
+        self.progress.setRange(0, 1)
+        self.gpu_badge = QLabel()
+        sb.addWidget(self.coord_lbl, 1)
+        sb.addPermanentWidget(self.progress)
+        sb.addPermanentWidget(self.gpu_badge)
+        for key, slot in ((QKeySequence.Open, self.open_project), (QKeySequence.Save, self.save_project)):
+            a = QAction(self)
+            a.setShortcut(key)
+            a.triggered.connect(slot)
+            self.addAction(a)
+
+    def _dock(self, title, widget, area):
+        d = QDockWidget(title, self)
+        d.setWidget(widget)
+        d.setObjectName(title)
+        self.addDockWidget(area, d)
+        return d
+
+    def _build_ribbon(self):
+        R = self.ribbon
+        # HOME
+        p = R.page("Home")
+        g = R.group(p, "Project")
+        g.add("New", "+", C["data"], self.new_project, "Start a new survey project")
+        g.add("Open", "↥", C["data"], self.open_project, "Open a .mdsproj project folder")
+        g.add("Save", "↧", C["data"], self.save_project, "Save the project (Ctrl+S)")
+        g = R.group(p, "Import")
+        g.add("Points /\nScan", "#cloud", C["lidar"], self.import_points, "LAS/LAZ, PLY, E57, XYZ, CSV from drones, TLS or mobile scanners")
+        g.add("Raster\nDEM/Ortho", "▦", C["surface"], self.import_raster, "GeoTIFF DEM, DSM or orthophoto")
+        g.add("GCPs", "#target", C["georef"], self.import_gcps, "Auto-detects Name, Easting/Northing/Elevation, X/Y/Z, Lat/Lon columns")
+        g.add("Breaklines", "╱", C["surface"], self.import_breaklines, "3D polylines (DXF/CSV): toes, crests, roads, water edges")
+        g = R.group(p, "Coordinate system")
+        g.add("Set CRS", "⊕", C["georef"], self.choose_crs, "Any EPSG/ESRI system worldwide; Arc 1950 UTM 35S/36S preset")
+        g.add("Transform\nlayer", "⇄", C["georef"], self.transform_layer, "Reproject points between CRSs (e.g. WGS 84 → Arc 1950)")
+        g = R.group(p, "Compute")
+        g.add("GPU\ninfo", "⚡", C["report"], self.show_gpu, "Show the detected GPU and acceleration backend")
+
+        # PHOTOGRAMMETRY
+        p = R.page("Photogrammetry")
+        g = R.group(p, "Images")
+        g.add("Scan\nimages", "#drone", C["photo"], self.scan_images, "Read EXIF/XMP: GNSS, RTK status, gimbal, GSD")
+        g.add("Auto-tag\nGCPs", "#target", C["photo"], self.autotag_gcps, "Find GCP targets in photos automatically")
+        g = R.group(p, "Process (OpenDroneMap)")
+        g.add("Process\nfull", "▶", C["photo"], self.run_odm, "Point cloud, DSM, DTM, orthophoto, mesh. Uses GPU image when NVIDIA GPU found")
+        g.add("NodeODM\nserver", "☁", C["photo"], self.run_nodeodm, "Send to a NodeODM / WebODM processing server")
+        g.add("Load\nresults", "↥", C["photo"], self.load_odm, "Load ODM outputs into the project")
+        g = R.group(p, "Quick")
+        g.add("Quick\nmosaic", "▦", C["photo"], self.quick_mosaic, "Fast field mosaic from EXIF (not survey grade)")
+
+        # LIDAR
+        p = R.page("LiDAR && Scans")
+        g = R.group(p, "Clean")
+        g.add("Denoise", "✶", C["lidar"], self.lidar_denoise, "Statistical outlier removal (class 7 noise)")
+        g.add("Thin", "⋯", C["lidar"], self.lidar_thin, "Voxel thinning")
+        g.add("Ground\n(SMRF)", "⏚", C["lidar"], self.lidar_ground, "Classify bare-earth ground (ASPRS class 2)")
+        g = R.group(p, "Models")
+        g.add("DSM", "▲", C["surface"], lambda: self.lidar_dem("dsm"), "Digital surface model (highest return)")
+        g.add("DTM", "△", C["surface"], lambda: self.lidar_dem("dtm"), "Digital terrain model from ground points")
+        g = R.group(p, "Scanner")
+        g.add("Register\n(ICP)", "⇆", C["lidar"], self.lidar_icp, "Align a scan to a reference cloud (point-to-plane ICP)")
+        g.add("Tunnel\nprofile", "◠", C["lidar"], self.tunnel_profile, "Underground profiles, overbreak / underbreak")
+        g.add("Export\nLAS", "↧", C["lidar"], self.export_las, "Write LAS/LAZ 1.4 with classification and CRS")
+
+        # SURFACES
+        p = R.page("Surfaces")
+        g = R.group(p, "Interpolate")
+        g.add("TIN", "#tin", C["surface"], lambda: self.make_surface("tin"), "Delaunay TIN, linear (honours breaklines)")
+        g.add("TIN\ncubic", "#tin", C["surface"], lambda: self.make_surface("tin_cubic"), "Clough-Tocher C1 smooth TIN")
+        g.add("IDW", "⁘", C["surface"], lambda: self.make_surface("idw"), "Inverse distance weighting (GPU)")
+        g.add("Kriging", "≈", C["surface"], lambda: self.make_surface("kriging"), "Ordinary kriging, auto variogram (GPU)")
+        g = R.group(p, "Condition")
+        g.add("Despike", "✂", C["surface"], self.despike, "Remove spikes and pits")
+        g.add("Smooth", "∿", C["surface"], self.smooth_surface, "NaN-aware Gaussian smoothing")
+        g.add("Fill\ngaps", "◍", C["surface"], self.fill_gaps, "Fill small no-data holes")
+        g = R.group(p, "Analyse / export")
+        g.add("Slope", "⦟", C["surface"], self.slope_map, "Slope map in degrees")
+        g.add("GeoTIFF", "↧", C["surface"], self.export_geotiff, "Export DEM as Cloud-optimised GeoTIFF / ASCII grid")
+
+        # CONTOURS
+        p = R.page("Contours")
+        g = R.group(p, "Generate")
+        g.add("Contours", "#contours", C["contour"], self.make_contours, "From any surface: TIN, IDW, kriging, with breaklines")
+        g.add("Clean &\nsmooth", "∿", C["contour"], self.make_contours, "Despike, simplify, smooth with no crossings")
+        g = R.group(p, "QC / export")
+        g.add("Check\ncrossings", "✓", C["contour"], self.check_crossings, "Verify no contours cross")
+        g.add("DXF", "↧", C["contour"], self.export_contours_dxf, "AutoCAD DXF, index/intermediate layers, labels")
+        g.add("GeoJSON", "↧", C["contour"], self.export_contours_geojson, "GIS export")
+
+        # VOLUMES
+        p = R.page("Volumes")
+        g = R.group(p, "Stockpiles & dumps")
+        g.add("Stockpile", "#pile", C["volume"], self.stockpile_volume, "Toe polygon + base surface; TIN prism + grid cross-check")
+        g.add("Auto-detect\npiles", "#pile", C["volume"], self.detect_piles, "Find all stockpiles/dumps and measure them")
+        g = R.group(p, "Surfaces")
+        g.add("Cut / fill\n2 surveys", "⇅", C["volume"], self.surface_change, "Pit advance, dump growth, tailings deposition")
+        g.add("To level", "▭", C["volume"], self.volume_to_level, "Volume above/below a fixed elevation")
+        g.add("Storage\ncurve", "≋", C["volume"], self.storage_curve, "Elevation-area-capacity: dams, TSF, reservoirs")
+        g = R.group(p, "Output")
+        g.add("Export\nCSV", "↧", C["volume"], self.export_results, "Save results table")
+
+        # GEOREFERENCE
+        p = R.page("Georeference")
+        g = R.group(p, "Control")
+        g.add("GCP\nadjust", "#target", C["georef"], self.gcp_adjust, "Least squares, blunder rejection, ASPRS 2023 stats")
+        g.add("Optimise\ncloud", "⊛", C["georef"], self.optimise_cloud, "7-parameter Helmert of point cloud to GCPs")
+        g = R.group(p, "Raster")
+        g.add("Georef\nimage", "▦", C["georef"], self.georef_image, "Warp an image with pixel↔ground GCPs (poly/TPS)")
+        g.add("Auto\ngeoref", "✦", C["georef"], self.auto_georef, "Automatic tie points against a reference ortho")
+
+        # VECTORISE & PLANS
+        p = R.page("Vectorise && Plans")
+        g = R.group(p, "Vectorise")
+        g.add("Crest /\nToe", "⌒", C["vector"], self.crest_toe, "Bench crests and toes from slope breaks")
+        g.add("Spot\nheights", "•", C["vector"], self.spot_heights, "Grid and high/low spot heights")
+        g.add("Ortho\nclasses", "◩", C["vector"], self.ortho_classes, "Water, vegetation, roads from orthophoto")
+        g = R.group(p, "Plans")
+        g.add("Surface\nplan", "#doc", C["vector"], self.render_plan, "Plan sheet A4-A0 with title block, grid, legend")
+        g.add("CAD\nDXF", "↧", C["vector"], self.export_plan_dxf, "All layers to DXF")
+
+        # REPORTS
+        p = R.page("Reports")
+        g = R.group(p, "Report")
+        g.add("Survey\nreport", "#doc", C["report"], self.build_report, "Full PDF report: CRS, accuracy, surfaces, contours, volumes")
+
+        # VIEW
+        p = R.page("View")
+        g = R.group(p, "Display")
+        g.add("Zoom\nall", "⤢", C["view"], self.zoom_all)
+        g.add("Redraw", "↻", C["view"], self.redraw)
+        g = R.group(p, "Theme")
+        g.add("Dark", "◐", C["view"], lambda: self.apply_theme("Midnight Mine"), "High contrast dark theme")
+        g.add("Light", "◑", C["view"], lambda: self.apply_theme("Daylight Survey"), "High contrast light theme")
+        g = R.group(p, "Help")
+        g.add("About", "?", C["view"], self.about)
+
+    # ================================================================ helpers
+    def apply_theme(self, name):
+        self.theme_name = name
+        self.setStyleSheet(stylesheet(name))
+        if hasattr(self, "map"):
+            self.map.apply_theme(THEMES[name])
+            self.redraw()
+
+    def _update_gpu_badge(self):
+        i = self.gpu_info
+        self.gpu_badge.setObjectName("GpuBadge" if i.available else "CpuBadge")
+        self.gpu_badge.setText(("⚡ GPU: " if i.available else "") + i.summary())
+        self.gpu_badge.setStyleSheet("")
+        self.setStyleSheet(stylesheet(self.theme_name))
+
+    @property
+    def crs(self):
+        return self.project.crs
+
+    def _crs_changed(self, idx):
+        code = self.crs_box.itemData(idx)
+        if code == "__search__":
+            self.choose_crs()
+            return
+        self.project.crs = code
+        self.log(f"Project CRS: {CRSmod.describe(code)['name']} (datum {CRSmod.describe(code)['datum']}, "
+                 f"ellipsoid {CRSmod.describe(code)['ellipsoid']})")
+
+    def log(self, msg):
+        self.console.appendPlainText(str(msg))
+
+    def error(self, msg):
+        self.log("ERROR: " + msg.split("\n\n")[0])
+        self.log(msg)
+        QMessageBox.critical(self, APP_NAME, msg.split("\n\n")[0])
+        self.progress.setRange(0, 1)
+
+    def run(self, label, fn, on_done, *a, **kw):
+        self.log(f"▶ {label}…")
+        self.progress.setRange(0, 0)
+        w = Worker(fn, *a, **kw)
+        def done(res):
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1)
+            self.log(f"✓ {label} done")
+            on_done(res)
+        w.signals.done.connect(done)
+        w.signals.failed.connect(self.error)
+        self.pool.start(w)
+
+    def add_layer(self, name, kind, data, source=""):
+        lyr = self.project.add(name, kind, data, source)
+        it = QTreeWidgetItem([lyr.name, kind])
+        it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+        it.setCheckState(0, Qt.Checked)
+        it.setData(0, Qt.UserRole, lyr.name)
+        self.layers.blockSignals(True)
+        self.layers.insertTopLevelItem(0, it)
+        self.layers.blockSignals(False)
+        self.layers.setCurrentItem(it)
+        self.redraw()
+        return lyr
+
+    def layer_by_name(self, name):
+        return next((l for l in self.project.layers if l.name == name), None)
+
+    def pick(self, kind, title="Select layer"):
+        """Selected layer of a kind, or ask the user."""
+        cur = self.layers.currentItem()
+        if cur:
+            l = self.layer_by_name(cur.data(0, Qt.UserRole))
+            if l and (l.kind == kind or (isinstance(kind, tuple) and l.kind in kind)):
+                return l
+        kinds = kind if isinstance(kind, tuple) else (kind,)
+        cands = [l for l in self.project.layers if l.kind in kinds]
+        if not cands:
+            QMessageBox.information(self, APP_NAME, f"No {' / '.join(kinds)} layer loaded yet.")
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        v = ParamDialog.ask(self, title, [("layer", "Layer", cands[-1].name, [c.name for c in cands])])
+        return self.layer_by_name(v["layer"]) if v else None
+
+    def points_of(self, layer):
+        d = layer.data
+        return d.xyz if hasattr(d, "xyz") and not hasattr(d, "points") else np.asarray(d)
+
+    def show_table(self, rows, title=""):
+        if not rows:
+            return
+        self.results = rows
+        cols = list(rows[0].keys())
+        self.table.clear()
+        self.table.setColumnCount(len(cols))
+        self.table.setRowCount(len(rows))
+        self.table.setHorizontalHeaderLabels(cols)
+        for r, row in enumerate(rows):
+            for c, k in enumerate(cols):
+                v = row[k]
+                txt = f"{v:,.3f}" if isinstance(v, float) else ("" if v is None else str(v))
+                it = QTableWidgetItem(txt)
+                if isinstance(v, (int, float)):
+                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table.setItem(r, c, it)
+        self.table.resizeColumnsToContents()
+        if title:
+            self.log(title)
+
+    def _layer_selected(self):
+        cur = self.layers.currentItem()
+        if not cur:
+            return
+        l = self.layer_by_name(cur.data(0, Qt.UserRole))
+        if not l:
+            return
+        info = {"Name": l.name, "Type": l.kind, "Source": l.source}
+        d = l.data
+        if hasattr(d, "stats"):
+            info.update({k: v for k, v in d.stats().items() if not isinstance(v, dict)})
+        if hasattr(d, "meta"):
+            info.update({k: v for k, v in d.meta.items() if isinstance(v, (str, int, float))})
+        if hasattr(d, "report"):
+            info.update(d.report)
+        self.props.setRowCount(len(info))
+        for r, (k, v) in enumerate(info.items()):
+            self.props.setItem(r, 0, QTableWidgetItem(str(k)))
+            self.props.setItem(r, 1, QTableWidgetItem(f"{v:,.3f}" if isinstance(v, float) else str(v)))
+
+    def _cursor(self, x, y):
+        z = ""
+        for l in reversed(self.project.layers):
+            if l.kind == "surface" and l.visible:
+                v = l.data.sample([x], [y])[0]
+                if np.isfinite(v):
+                    z = f"{v:.3f}"
+                    break
+        self.coord_lbl.setText(f"E {x:,.3f}   N {y:,.3f}   Z {z or '—'}   [{self.crs}]")
+
+    # ================================================================ drawing
+    def redraw(self):
+        if not hasattr(self, "map"):
+            return
+        from ..core.surface import hillshade
+        ax = self.map.ax
+        xl, yl = ax.get_xlim(), ax.get_ylim()
+        had = bool(ax.images or ax.lines or ax.collections)
+        self.map.clear()
+        visible = {}
+        for i in range(self.layers.topLevelItemCount()):
+            it = self.layers.topLevelItem(i)
+            visible[it.data(0, Qt.UserRole)] = it.checkState(0) == Qt.Checked
+        t = THEMES[self.theme_name]
+        for l in self.project.layers:
+            l.visible = visible.get(l.name, True)
+            if not l.visible:
+                continue
+            d = l.data
+            if l.kind == "ortho":
+                ax.imshow(d["rgb"], extent=d["extent"], zorder=0)
+            elif l.kind == "surface":
+                ax.imshow(d.z, extent=d.extent, cmap=d.meta.get("cmap", "terrain"), zorder=1, alpha=0.9)
+                if d.meta.get("cmap") is None:
+                    ax.imshow(hillshade(d), extent=d.extent, cmap="gray", alpha=0.3, zorder=2)
+            elif l.kind in ("cloud", "points"):
+                xyz = self.points_of(l)
+                step = max(1, len(xyz) // 150_000)
+                s = xyz[::step]
+                if getattr(d, "classification", None) is not None and (d.classification == 2).any():
+                    cls = d.classification[::step]
+                    ax.scatter(s[:, 0], s[:, 1], c=np.where(cls == 2, 0.2, np.where(cls == 7, 1.0, 0.6)), cmap="viridis", s=0.3, zorder=0.5, linewidths=0)
+                else:
+                    ax.scatter(s[:, 0], s[:, 1], c=s[:, 2], cmap="terrain", s=0.3, zorder=0.5, linewidths=0)
+            elif l.kind == "contours":
+                for ln in d.lines:
+                    ax.plot(ln.xy[:, 0], ln.xy[:, 1], color=t["accent"] if ln.major else "#E9C46A", lw=1.1 if ln.major else 0.5, zorder=4)
+            elif l.kind == "vector":
+                for layer, lines in d.items():
+                    col = {"crest": "#FF4D4D", "toe": "#4DA3FF", "stockpile": "#FF8FA3", "breakline": "#80ED99"}.get(layer, t["accent2"])
+                    for xy in lines:
+                        xy = np.asarray(xy)
+                        ax.plot(xy[:, 0], xy[:, 1], color=col, lw=1.4, zorder=5, ls="--" if layer == "toe" else "-")
+            elif l.kind == "gcps":
+                for p in d.points:
+                    ax.plot(p.easting, p.northing, "^", color="#2EC4B6" if p.is_check else "#FF4D4D", mec="white", ms=8, zorder=6)
+                    ax.annotate(p.name, (p.easting, p.northing), xytext=(5, 5), textcoords="offset points", color=t["text"], fontsize=7, zorder=6)
+        self.map.finish()
+        if had and xl != (0.0, 1.0):
+            ax.set_xlim(xl)
+            ax.set_ylim(yl)
+        self.map.canvas.draw_idle()
+
+    def zoom_all(self):
+        self.map.ax.autoscale()
+        self.map.ax.relim()
+        self.map.ax.autoscale_view()
+        self.redraw_full()
+
+    def redraw_full(self):
+        self.map.ax.set_xlim(0, 1)
+        self.map.ax.set_ylim(0, 1)
+        self.map.clear()
+        self.redraw()
+
+    # ================================================================ HOME actions
+    def new_project(self):
+        self.project = Project(crs=self.crs)
+        self.layers.clear()
+        self.redraw_full()
+
+    def save_project(self):
+        d = QFileDialog.getExistingDirectory(self, "Save project into folder") if not self.project.path else self.project.path
+        if d:
+            self.run("Saving project", self.project.save, lambda p: self.log(f"Saved to {p}"), d)
+
+    def open_project(self):
+        d = QFileDialog.getExistingDirectory(self, "Open project folder")
+        if not d:
+            return
+        def loaded(p):
+            self.project = Project(crs=p.crs)
+            self.layers.clear()
+            for l in p.layers:
+                self.add_layer(l.name, l.kind, l.data, l.source)
+            self.project.path = p.path
+            self.redraw_full()
+        self.run("Opening project", Project.load, loaded, d)
+
+    def import_points(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import point cloud / scan", "", POINT_FILTER)
+        if not path:
+            return
+        from ..core import lidar
+        def done(pc):
+            if pc.crs and pc.crs != self.crs:
+                self.log(f"File CRS is {pc.crs}; project CRS is {self.crs}. Use Home ▸ Transform layer if they differ.")
+            pc.crs = pc.crs or self.crs
+            self.add_layer(Path(path).stem, "cloud", pc, path)
+            self.log(json.dumps(pc.stats(), default=str))
+            self.redraw_full()
+        self.run(f"Reading {Path(path).name}", lidar.read, done, path, self.crs)
+
+    def import_raster(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import raster", "", RASTER_FILTER)
+        if not path:
+            return
+        def read(p):
+            import rasterio
+            with rasterio.open(p) as src:
+                if src.count >= 3:
+                    rgb = np.moveaxis(src.read([1, 2, 3], out_shape=(3, min(src.height, 3000), min(src.width, 3000) * src.width // max(src.width, 1))), 0, -1)
+                    b = src.bounds
+                    return ("ortho", {"rgb": rgb, "extent": (b.left, b.right, b.bottom, b.top), "path": p})
+            from ..core.surface import read_geotiff
+            return ("surface", read_geotiff(p))
+        def done(res):
+            self.add_layer(Path(path).stem, res[0], res[1], path)
+            self.redraw_full()
+        self.run(f"Reading {Path(path).name}", read, done, path)
+
+    def import_gcps(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import GCPs", "", "GCP files (*.csv *.txt *.xyz *.xlsx *.dat);;All files (*)")
+        if not path:
+            return
+        from ..core.gcp import load_gcps
+        v = ParamDialog.ask(self, "GCP import", [("src", "Coordinates in file are", "Same as project CRS",
+                                                    ["Same as project CRS", "WGS 84 lat/long (EPSG:4326)", "Other EPSG…"]),
+                                                   ("other", "Other source EPSG", "EPSG:32735", "str")],
+                            "Columns are detected automatically (Name, Easting/Northing/Elevation, X/Y/Z, Lat/Lon, Check). "
+                            "Files using Y = Easting, X = Northing are recognised from the coordinate values.")
+        if not v:
+            return
+        src = None if v["src"].startswith("Same") else ("EPSG:4326" if v["src"].startswith("WGS") else v["other"])
+        def done(gs):
+            self.project.gcps = gs
+            self.add_layer(Path(path).stem, "gcps", gs, path)
+            self.log(f"Detected columns: {gs.mapping}")
+            for w in gs.warnings:
+                self.log("⚠ " + w)
+            self.show_table([{"Name": p.name, "Easting": p.easting, "Northing": p.northing, "Elevation": p.elevation,
+                              "Type": "Check" if p.is_check else "Control"} for p in gs.points], f"{len(gs.points)} GCPs loaded")
+        self.run("Loading GCPs", load_gcps, done, path, self.crs, src)
+
+    def import_breaklines(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import breaklines", "", "DXF / CSV (*.dxf *.csv *.txt);;All files (*)")
+        if not path:
+            return
+        def read(p):
+            lines = []
+            if p.lower().endswith(".dxf"):
+                import ezdxf
+                doc = ezdxf.readfile(p)
+                for e in doc.modelspace():
+                    if e.dxftype() == "POLYLINE":
+                        lines.append(np.array([v.dxf.location[:3] for v in e.vertices]))
+                    elif e.dxftype() == "LWPOLYLINE":
+                        el = e.dxf.elevation
+                        lines.append(np.array([(x, y, el) for x, y, *_ in e.get_points()]))
+                    elif e.dxftype() == "LINE":
+                        lines.append(np.array([e.dxf.start[:3], e.dxf.end[:3]]))
+            else:
+                from ..core.gcp import load_gcps
+                gs = load_gcps(p, self.crs)
+                lines.append(gs.xyz)
+            return lines
+        self.run("Reading breaklines", read, lambda ls: self.add_layer(Path(path).stem, "vector", {"breakline": ls}, path), path)
+
+    def choose_crs(self):
+        from PySide6.QtWidgets import QInputDialog
+        text, ok = QInputDialog.getText(self, "Coordinate system", "Search name or code (e.g. 'Arc 1950', 'UTM zone 36S', '32736'):")
+        if not ok or not text:
+            return
+        hits = CRSmod.search(text, 200)
+        if not hits:
+            QMessageBox.information(self, APP_NAME, "No coordinate system found.")
+            return
+        v = ParamDialog.ask(self, "Select CRS", [("crs", "CRS", None, [f"{c}  {n}" for c, n in hits])])
+        if not v:
+            return
+        code = v["crs"].split()[0]
+        self.crs_box.blockSignals(True)
+        self.crs_box.insertItem(0, v["crs"], code)
+        self.crs_box.setCurrentIndex(0)
+        self.crs_box.blockSignals(False)
+        self._crs_changed(0)
+
+    def transform_layer(self):
+        l = self.pick(("cloud", "points", "gcps"))
+        if not l:
+            return
+        v = ParamDialog.ask(self, "Transform layer", [("src", "From CRS", getattr(l.data, "crs", "EPSG:4326") or "EPSG:4326", "str"),
+                                                       ("dst", "To CRS", self.crs, "str")])
+        if not v:
+            return
+        t = CRSmod.Transformer3D(v["src"], v["dst"])
+        self.log(f"Transformation: {t.description}" + (f" (accuracy {t.accuracy_m} m)" if t.accuracy_m else ""))
+        if l.kind == "gcps":
+            x, y, z = t([p.easting for p in l.data.points], [p.northing for p in l.data.points], [p.elevation for p in l.data.points])
+            for p, a, b, c in zip(l.data.points, x, y, z):
+                p.easting, p.northing, p.elevation = float(a), float(b), float(c)
+            l.data.crs = v["dst"]
+        else:
+            xyz = self.points_of(l)
+            x, y, z = t(xyz[:, 0], xyz[:, 1], xyz[:, 2])
+            l.data.xyz = np.column_stack([x, y, z])
+            l.data.crs = v["dst"]
+        self.redraw_full()
+
+    def show_gpu(self):
+        self.gpu_info = gpu.detect(force_refresh=True)
+        self._update_gpu_badge()
+        i = self.gpu_info
+        devs = "\n".join(f"  • {d['vendor']} {d['name']} ({d.get('memory_mb', 0)} MB)" for d in i.devices) or "  none found"
+        QMessageBox.information(self, "Compute device",
+                                f"Active backend: {i.summary()}\n\nGPUs on this machine:\n{devs}\n\n" + "\n".join(i.notes) +
+                                "\n\nTo enable NVIDIA acceleration install CuPy: pip install cupy-cuda12x")
+
+    # ================================================================ PHOTOGRAMMETRY
+    def scan_images(self):
+        d = QFileDialog.getExistingDirectory(self, "Folder with drone images")
+        if not d:
+            return
+        from ..core import photogrammetry as P
+        def work(folder):
+            ims = P.scan_images(folder)
+            return ims, P.flight_summary(ims, self.crs)
+        def done(res):
+            ims, summ = res
+            self._images = ims
+            self._images_dir = d
+            self.show_table([{"Image": Path(i.path).name, "Lat": i.lat, "Lon": i.lon, "Alt": i.alt, "Rel. alt": i.rel_alt,
+                              "Yaw": i.yaw, "Camera": i.model, "RTK": i.rtk, "GSD cm": P.gsd_cm(i)} for i in ims],
+                            "Flight summary: " + json.dumps(summ, default=str))
+            from ..core.crs import transform
+            pos = [(i.lon, i.lat) for i in ims if i.lat is not None]
+            if pos:
+                e, n = transform(*zip(*pos), src="EPSG:4326", dst=self.crs)
+                self.add_layer("Camera positions", "points", np.column_stack([e, n, np.zeros(len(e))]), d)
+                self.redraw_full()
+        self.run("Scanning images", work, done, d)
+
+    def autotag_gcps(self):
+        if not getattr(self, "_images", None) or not self.project.gcps:
+            QMessageBox.information(self, APP_NAME, "Scan images and import GCPs first.")
+            return
+        from ..core import photogrammetry as P
+        self.run("Auto-tagging GCPs", P.tag_gcps_in_images, lambda n: self.log(f"{n} GCP image observations found"),
+                 self._images, self.project.gcps, self.crs)
+
+    def _odm_opts(self):
+        from ..core import photogrammetry as P
+        v = ParamDialog.ask(self, "Photogrammetry processing", [
+            ("quality", "Quality", "high", ["ultra", "high", "medium", "low"]),
+            ("ortho", "Orthophoto resolution (cm/px)", 2.0, "float"),
+            ("dem", "DEM resolution (cm/px)", 5.0, "float"),
+            ("slope", "Ground filter slope (pit walls: 0.4-0.7)", 0.15, "float"),
+            ("mesh", "3D mesh orthophoto (buildings, plant)", False, "bool"),
+            ("gpu", "GPU", "auto", ["auto", "on", "off"]),
+            ("project", "Output project folder", str(Path.home() / "MapsDrone_ODM"), "dir")],
+            "Produces dense point cloud (LAZ), DSM, DTM and orthophoto via OpenDroneMap. GCP image observations are used when tagged.")
+        if not v:
+            return None, None
+        return P.ODMOptions(quality=v["quality"], orthophoto_resolution_cm=v["ortho"], dem_resolution_cm=v["dem"],
+                            smrf_slope=v["slope"], use_3dmesh=v["mesh"], gpu=v["gpu"], crs=self.crs), v["project"]
+
+    def run_odm(self):
+        d = getattr(self, "_images_dir", None) or QFileDialog.getExistingDirectory(self, "Images folder")
+        if not d:
+            return
+        opts, proj = self._odm_opts()
+        if not opts:
+            return
+        from ..core import photogrammetry as P
+        def work():
+            return P.run_odm(d, proj, opts, self.project.gcps, log=lambda m: None)
+        self.log("Command: " + " ".join(P.odm_command(d, proj, opts)))
+        self.run("OpenDroneMap processing", work, self._load_products)
+
+    def run_nodeodm(self):
+        d = getattr(self, "_images_dir", None) or QFileDialog.getExistingDirectory(self, "Images folder")
+        if not d:
+            return
+        opts, proj = self._odm_opts()
+        if not opts:
+            return
+        v = ParamDialog.ask(self, "NodeODM server", [("host", "Host", "localhost", "str"), ("port", "Port", 3000, "int")])
+        if not v:
+            return
+        from ..core import photogrammetry as P
+        self.run("NodeODM processing", P.run_nodeodm, self._load_products, d, opts, v["host"], v["port"], proj)
+
+    def load_odm(self):
+        d = QFileDialog.getExistingDirectory(self, "ODM project folder")
+        if d:
+            from ..core import photogrammetry as P
+            self._load_products(P.odm_products(d))
+
+    def _load_products(self, prods):
+        from ..core import lidar
+        from ..core.surface import read_geotiff
+        self.log("Products: " + json.dumps(prods, indent=1))
+        for k in ("dtm", "dsm"):
+            if k in prods:
+                g = read_geotiff(prods[k])
+                g.name = k.upper()
+                self.add_layer(k.upper(), "surface", g, prods[k])
+        if "point_cloud" in prods:
+            self.add_layer("Dense cloud", "cloud", lidar.read(prods["point_cloud"], self.crs), prods["point_cloud"])
+        if "orthophoto" in prods:
+            import rasterio
+            with rasterio.open(prods["orthophoto"]) as src:
+                f = max(src.width, src.height) / 3000
+                rgb = np.moveaxis(src.read([1, 2, 3], out_shape=(3, int(src.height / max(f, 1)), int(src.width / max(f, 1)))), 0, -1)
+                b = src.bounds
+            self.add_layer("Orthophoto", "ortho", {"rgb": rgb, "extent": (b.left, b.right, b.bottom, b.top), "path": prods["orthophoto"]})
+        self.redraw_full()
+
+    def quick_mosaic(self):
+        if not getattr(self, "_images", None):
+            QMessageBox.information(self, APP_NAME, "Scan an image folder first.")
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "Save mosaic", "quick_mosaic.tif", RASTER_FILTER)
+        if out:
+            from ..core import photogrammetry as P
+            self.run("Quick mosaic", P.quick_orthomosaic, lambda p: self._load_products({"orthophoto": p}),
+                     self._images, out, self.crs, log=lambda m: None)
+
+    # ================================================================ LIDAR
+    def lidar_denoise(self):
+        l = self.pick("cloud")
+        if not l:
+            return
+        v = ParamDialog.ask(self, "Denoise", [("k", "Neighbours", 12, "int"), ("std", "Std ratio", 2.5, "float")])
+        if v:
+            from ..core import lidar
+            def done(res):
+                pc, n = res
+                l.data = pc
+                self.log(f"{n:,} noise points classified (class 7)")
+                self.redraw()
+            self.run("Denoising", lidar.denoise, done, l.data, v["k"], v["std"])
+
+    def lidar_thin(self):
+        l = self.pick("cloud")
+        v = l and ParamDialog.ask(self, "Voxel thinning", [("size", "Voxel size (m)", 0.1, "float")])
+        if v:
+            from ..core import lidar
+            self.run("Thinning", lidar.voxel_thin, lambda pc: self.add_layer(l.name + " thinned", "cloud", pc), l.data, v["size"])
+
+    def lidar_ground(self):
+        l = self.pick("cloud")
+        v = l and ParamDialog.ask(self, "SMRF ground filter", [
+            ("cell", "Cell (m)", 1.0, "float"), ("slope", "Slope (rise/run)", 0.15, "float", "0.15 flat; 0.3-0.7 pits, dumps, dam walls"),
+            ("window", "Max object size (m)", 18.0, "float", "Largest building/plant/vehicle to remove"),
+            ("thr", "Elevation threshold (m)", 0.5, "float")])
+        if v:
+            from ..core import lidar
+            def done(pc):
+                l.data = pc
+                self.log(json.dumps(pc.stats().get("classes", {})))
+                self.redraw()
+            self.run("Ground classification", lidar.classify_ground, done, l.data, cell=v["cell"], slope=v["slope"],
+                     window=v["window"], elevation_threshold=v["thr"])
+
+    def lidar_dem(self, kind):
+        l = self.pick(("cloud", "points"))
+        if not l:
+            return
+        from ..core import surface as S
+        xyz = self.points_of(l)
+        v = ParamDialog.ask(self, kind.upper(), [("cell", "Cell size (m)", S.suggest_cell(xyz), "float"),
+                                                 ("method", "Interpolation (DTM)", "tin", ["tin", "tin_cubic", "idw", "kriging"])])
+        if not v:
+            return
+        def work():
+            if kind == "dsm":
+                return S.dsm_from_points(xyz, v["cell"], self.crs)
+            cls = getattr(l.data, "classification", None)
+            mask = (cls == 2) if cls is not None and (cls == 2).any() else None
+            return S.dtm_from_points(xyz, v["cell"], self.crs, mask, v["method"])
+        self.run(f"Building {kind.upper()}", work, lambda g: self.add_layer(f"{kind.upper()} {l.name}", "surface", g))
+
+    def lidar_icp(self):
+        if len(self.project.get("cloud")) < 2:
+            QMessageBox.information(self, APP_NAME, "Load two scans (moving and reference).")
+            return
+        names = [c.name for c in self.project.get("cloud")]
+        v = ParamDialog.ask(self, "ICP registration", [("mov", "Moving scan", names[-1], names), ("ref", "Reference", names[0], names),
+                                                       ("iters", "Max iterations", 50, "int")])
+        if not v:
+            return
+        from ..core import lidar
+        mov, ref = self.layer_by_name(v["mov"]), self.layer_by_name(v["ref"])
+        def work():
+            a = lidar.voxel_thin(mov.data, 0.2).xyz
+            b = lidar.voxel_thin(ref.data, 0.2).xyz
+            R, t, rms, it = lidar.icp(a, b, v["iters"])
+            mov.data.xyz = mov.data.xyz @ R.T + t
+            return rms, it
+        self.run("ICP registration", work, lambda r: (self.log(f"ICP RMS {r[0]:.4f} m after {r[1]} iterations"), self.redraw()))
+
+    def tunnel_profile(self):
+        l = self.pick("cloud")
+        v = l and ParamDialog.ask(self, "Tunnel / drive profile", [
+            ("ax", "Axis start E,N,Z", "", "str"), ("bx", "Axis end E,N,Z", "", "str"), ("st", "Station (m)", 5.0, "float"),
+            ("th", "Slice thickness (m)", 0.2, "float"), ("w", "Design width (m)", 5.0, "float"), ("h", "Design height (m)", 5.0, "float")])
+        if not v:
+            return
+        from ..core import lidar
+        a = [float(s) for s in v["ax"].split(",")]
+        b = [float(s) for s in v["bx"].split(",")]
+        off, hgt = lidar.tunnel_profile(l.data.xyz, a, b, v["st"], v["th"])
+        w, h = v["w"], v["h"]
+        arc = [(w / 2 * np.cos(t), h - w / 2 + w / 2 * np.sin(t)) for t in np.linspace(0, np.pi, 20)]
+        design = [(-w / 2, 0), (w / 2, 0)] + arc[:: 1]
+        design = [(-w / 2, 0), (w / 2, 0), (w / 2, h - w / 2)] + arc[1:-1] + [(-w / 2, h - w / 2)]
+        res = lidar.over_under_break(off, hgt - hgt.min(), design)
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(6, 6))
+        ax.scatter(off, hgt - hgt.min(), s=2, c=res["deviation"], cmap="coolwarm")
+        dx, dy = zip(*(design + [design[0]]))
+        ax.plot(dx, dy, "k-")
+        ax.set_aspect("equal")
+        ax.set_title(f"Station {v['st']} m: overbreak max {res['max_overbreak']:.2f} m, underbreak max {res['max_underbreak']:.2f} m")
+        plt.show(block=False)
+        self.show_table([{k: v_ for k, v_ in res.items() if k != "deviation"}], "Tunnel profile")
+
+    def export_las(self):
+        l = self.pick("cloud")
+        if not l:
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "Export LAS/LAZ", l.name + ".laz", "LAZ (*.laz);;LAS (*.las)")
+        if out:
+            from ..core import lidar
+            self.run("Writing LAS", lidar.write_las, lambda p: self.log(f"Saved {p}"), l.data, out)
+
+    # ================================================================ SURFACES
+    def make_surface(self, method):
+        l = self.pick(("cloud", "points", "gcps"))
+        if not l:
+            return
+        from ..core import surface as S
+        xyz = l.data.xyz if l.kind == "gcps" else self.points_of(l)
+        cls = getattr(l.data, "classification", None)
+        spec = [("cell", "Cell size (m)", S.suggest_cell(xyz), "float"),
+                ("max_edge", "Max triangle edge (0 = none)", 0.0, "float", "Stops triangles bridging gaps / outside the survey")]
+        if cls is not None and (cls == 2).any():
+            spec.append(("ground", "Use ground points only (DTM)", True, "bool"))
+        if method == "idw":
+            spec += [("power", "Power", 2.0, "float"), ("k", "Neighbours", 12, "int")]
+        if method == "kriging":
+            spec += [("vg", "Variogram", "auto", ["auto", "spherical", "exponential", "gaussian", "linear"]), ("k", "Neighbours", 16, "int"),
+                     ("sub", "Max points (subsample)", 200000, "int")]
+        bl = [b for l2 in self.project.get("vector") for b in l2.data.get("breakline", [])]
+        if bl:
+            spec.append(("use_bl", f"Use {len(bl)} breaklines", True, "bool"))
+        v = ParamDialog.ask(self, f"Surface: {method}", spec)
+        if not v:
+            return
+        def work():
+            pts = xyz[cls == 2] if v.get("ground") else xyz
+            kw = {"crs": self.crs, "max_edge": v["max_edge"] or None}
+            if method == "idw":
+                kw.update(power=v["power"], k=v["k"])
+            if method == "kriging":
+                kw.update(variogram=v["vg"], k=v["k"])
+                if len(pts) > v["sub"]:
+                    pts = pts[np.random.default_rng(0).choice(len(pts), v["sub"], replace=False)]
+            return S.make_surface(pts, v["cell"], method, breaklines=bl if v.get("use_bl") else None, **kw)
+        self.run(f"{method} surface", work, lambda g: self.add_layer(f"{g.name} {l.name}", "surface", g))
+
+    def _surface_op(self, title, fn, spec=None):
+        l = self.pick("surface")
+        if not l:
+            return
+        v = ParamDialog.ask(self, title, spec) if spec else {}
+        if v is None:
+            return
+        self.run(title, fn, lambda g: self.add_layer(g.name, "surface", g), l.data, **v)
+
+    def despike(self):
+        from ..core.surface import remove_spikes
+        def f(g, k):
+            out, n = remove_spikes(g, k)
+            self.log(f"{n} spike cells removed")
+            return out
+        self._surface_op("Despike", f, [("k", "Threshold (× MAD)", 4.0, "float")])
+
+    def smooth_surface(self):
+        from ..core.surface import nan_gaussian
+        self._surface_op("Smooth", lambda g, sigma: g.like(nan_gaussian(g.z, sigma), g.name + " smoothed"),
+                         [("sigma", "Sigma (cells)", 1.0, "float")])
+
+    def fill_gaps(self):
+        from ..core.surface import fill_gaps
+        self._surface_op("Fill gaps", lambda g, n: fill_gaps(g, n), [("n", "Max hole size (cells)", 200, "int")])
+
+    def slope_map(self):
+        from ..core.surface import slope_degrees
+        def f(g):
+            s = g.like(slope_degrees(g), g.name + " slope (°)")
+            s.meta["cmap"] = "magma"
+            return s
+        self._surface_op("Slope", f)
+
+    def export_geotiff(self):
+        l = self.pick("surface")
+        if not l:
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "Export surface", l.name + ".tif", "GeoTIFF (*.tif);;ESRI ASCII grid (*.asc)")
+        if out:
+            from ..core import surface as S
+            (S.write_ascii_grid if out.endswith(".asc") else S.write_geotiff)(l.data, out)
+            self.log(f"Saved {out}")
+
+    # ================================================================ CONTOURS
+    def make_contours(self):
+        l = self.pick("surface")
+        if not l:
+            return
+        from ..core import contours as Cn
+        st = l.data.stats()
+        rng = st.get("max", 1) - st.get("min", 0)
+        iv = float(next((x for x in (0.25, 0.5, 1, 2, 5, 10, 20) if rng / x <= 60), 20))
+        v = ParamDialog.ask(self, "Contours", [
+            ("interval", "Interval (m)", iv, "float"), ("major", "Index contour every", 5, "int"), ("base", "Base elevation", 0.0, "float"),
+            ("despike", "Remove spikes / pits", True, "bool"), ("sigma", "Surface smoothing (cells, 0 = off)", 1.0, "float"),
+            ("line", "Line smoothing", "chaikin", ["none", "chaikin", "gaussian"]), ("iters", "Smoothing strength", 3, "int"),
+            ("simplify", "Simplify tolerance (m, 0 = auto)", 0.0, "float"), ("min_area", "Drop closed rings smaller than (m², 0 = auto)", 0.0, "float"),
+            ("nocross", "Guarantee no crossing contours", True, "bool")],
+            "Contours of a single surface never cross; line smoothing is automatically reduced wherever it would cause a crossing.")
+        if not v:
+            return
+        opts = Cn.ContourOptions(interval=v["interval"], major_every=v["major"], base=v["base"], surface_smoothing=v["sigma"],
+                                 despike=v["despike"], line_smoothing=v["line"], smoothing_iterations=v["iters"],
+                                 simplify_tolerance=v["simplify"], min_closed_area=v["min_area"], prevent_crossing=v["nocross"])
+        def done(cs):
+            self.add_layer(f"Contours {v['interval']:g} m {l.name}", "contours", cs)
+            self.show_table([cs.report], f"Contours: {len(cs.lines)} lines, crossings = {cs.report['crossings_after']}")
+        self.run("Generating contours", Cn.generate, done, l.data, opts)
+
+    def check_crossings(self):
+        l = self.pick("contours")
+        if l:
+            from ..core.contours import count_crossings
+            n = count_crossings(l.data)
+            QMessageBox.information(self, "Contour QC", f"{n} crossing pairs found." + (" ✓ Clean." if n == 0 else ""))
+
+    def export_contours_dxf(self):
+        l = self.pick("contours")
+        if l:
+            out, _ = QFileDialog.getSaveFileName(self, "Export DXF", "contours.dxf", "DXF (*.dxf)")
+            if out:
+                from ..core.contours import to_dxf
+                to_dxf(l.data, out)
+                self.log(f"Saved {out}")
+
+    def export_contours_geojson(self):
+        l = self.pick("contours")
+        if l:
+            out, _ = QFileDialog.getSaveFileName(self, "Export GeoJSON", "contours.geojson", "GeoJSON (*.geojson)")
+            if out:
+                from ..core.contours import to_geojson
+                Path(out).write_text(json.dumps(to_geojson(l.data)))
+                self.log(f"Saved {out}")
+
+    # ================================================================ VOLUMES
+    def _toe_polygons(self):
+        polys = []
+        for l in self.project.get("vector"):
+            for key in ("stockpile", "boundary", "breakline"):
+                polys += [(f"{l.name}:{key}{i + 1}", np.asarray(p)) for i, p in enumerate(l.data.get(key, []))]
+        return polys
+
+    def stockpile_volume(self):
+        l = self.pick("surface")
+        if not l:
+            return
+        polys = self._toe_polygons()
+        v = ParamDialog.ask(self, "Stockpile volume", [
+            ("name", "Name", "Stockpile 1", "str"),
+            ("toe", "Toe polygon", "From file…", ["From file…"] + [p[0] for p in polys]),
+            ("base", "Base surface", "triangulated", ["triangulated", "plane", "average", "lowest", "elevation"]),
+            ("elev", "Base elevation (if 'elevation')", 0.0, "float"),
+            ("density", "Density (t/m³, 0 = none)", 0.0, "float"), ("swell", "Swell / bulking factor", 1.0, "float")],
+            "TIN prism (exact) and grid Simpson / average methods are computed and compared.")
+        if not v:
+            return
+        if v["toe"] == "From file…":
+            path, _ = QFileDialog.getOpenFileName(self, "Toe polygon (CSV/TXT)")
+            if not path:
+                return
+            from ..core.gcp import load_gcps
+            toe = load_gcps(path, self.crs).xyz
+        else:
+            toe = dict(polys)[v["toe"]]
+        from ..core import volume as V
+        src_pts = next((self.points_of(x) for x in self.project.layers if x.kind in ("cloud", "points")), None)
+        def done(res):
+            self.project.volumes += res["results"]
+            self.show_table([r.as_row() for r in res["results"]], f"Methods agree within {res['difference_pct']:.2f}%")
+            self.add_layer(v["name"] + " toe", "vector", {"stockpile": [toe]})
+        self.run("Stockpile volume", V.stockpile, done, v["name"], src_pts, l.data, toe, v["base"], v["elev"],
+                 None, v["density"] or None, v["swell"])
+
+    def detect_piles(self):
+        l = self.pick("surface")
+        v = l and ParamDialog.ask(self, "Auto-detect stockpiles", [("h", "Min height (m)", 1.0, "float"), ("a", "Min area (m²)", 50.0, "float"),
+                                                                    ("w", "Base window (m)", 60.0, "float"), ("density", "Density (t/m³)", 0.0, "float")])
+        if not v:
+            return
+        from ..core import vectorize as Vz, volume as V
+        def work():
+            piles = Vz.detect_stockpiles(l.data, v["h"], v["a"], v["w"])
+            rows, res = [], []
+            for i, p in enumerate(piles):
+                r = V.stockpile(f"Pile {i + 1}", None, l.data, p["toe"], "triangulated", density=v["density"] or None)
+                res += r["results"]
+                rows.append(r["results"][0].as_row())
+            return piles, rows, res
+        def done(out):
+            piles, rows, res = out
+            self.project.volumes += res
+            self.add_layer("Detected stockpiles", "vector", {"stockpile": [p["toe"] for p in piles]})
+            self.show_table(rows, f"{len(piles)} stockpiles detected")
+        self.run("Detecting stockpiles", work, done)
+
+    def surface_change(self):
+        surfs = self.project.get("surface")
+        if len(surfs) < 2:
+            QMessageBox.information(self, APP_NAME, "Load two surfaces (e.g. this month and last month).")
+            return
+        names = [s.name for s in surfs]
+        v = ParamDialog.ask(self, "Cut / fill between surveys", [("new", "Current surface", names[-1], names), ("old", "Previous / design", names[0], names)])
+        if not v:
+            return
+        from ..core import volume as V
+        def done(res):
+            r, diff = res
+            diff.meta["cmap"] = "RdBu"
+            self.project.volumes.append(r)
+            self.add_layer("Cut/fill " + v["new"], "surface", diff)
+            self.show_table([r.as_row()], "Cut/fill computed")
+        self.run("Surface difference", V.surface_difference, done, self.layer_by_name(v["new"]).data, self.layer_by_name(v["old"]).data)
+
+    def volume_to_level(self):
+        l = self.pick("surface")
+        v = l and ParamDialog.ask(self, "Volume to level", [("z", "Reference elevation (m)", float(np.nanmean(l.data.z)), "float")])
+        if v:
+            from ..core import volume as V
+            r = V.grid_volume(l.data, v["z"], None, f"{l.name} vs {v['z']:g}", "simpson")
+            self.project.volumes.append(r)
+            self.show_table([r.as_row()], "Volume to level")
+
+    def storage_curve(self):
+        l = self.pick("surface")
+        if l:
+            from ..core import volume as V
+            self.show_table(V.water_storage_curve(l.data), "Elevation-area-capacity table")
+
+    def export_results(self):
+        if not self.results:
+            return
+        out, _ = QFileDialog.getSaveFileName(self, "Export CSV", "results.csv", "CSV (*.csv)")
+        if out:
+            with open(out, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=list(self.results[0].keys()))
+                w.writeheader()
+                w.writerows(self.results)
+            self.log(f"Saved {out}")
+
+    # ================================================================ GEOREFERENCE
+    def gcp_adjust(self):
+        if not self.project.gcps:
+            QMessageBox.information(self, APP_NAME, "Import surveyed GCPs first.")
+            return
+        v = ParamDialog.ask(self, "GCP adjustment", [
+            ("model_file", "Model/measured coordinates of GCPs (CSV)", "", "file", "Coordinates of the same targets picked in the ortho / cloud"),
+            ("model", "Transformation", "helmert3d", ["helmert3d", "helmert", "affine", "poly2"]),
+            ("k", "Blunder rejection (× sigma)", 3.0, "float")])
+        if not v or not v["model_file"]:
+            return
+        from ..core import georef
+        from ..core.gcp import load_gcps
+        meas = {p.name: p for p in load_gcps(v["model_file"], self.crs).points}
+        ctrl = [p for p in self.project.gcps.points if p.name in meas and not p.is_check]
+        chk = [p for p in self.project.gcps.points if p.name in meas and p.is_check]
+        arr = lambda ps, src: np.array([[q.easting, q.northing, q.elevation] for q in ([meas[p.name] for p in ps] if src else ps)])
+        res = georef.adjust(arr(ctrl, True), arr(ctrl, False), v["model"], [p.name for p in ctrl], v["k"],
+                            arr(chk, True) if chk else None, arr(chk, False) if chk else None, [p.name for p in chk])
+        self.project.adjustment = res
+        rows = [{"Name": n, "dE": float(r[0]), "dN": float(r[1]), "dZ": float(r[2]) if len(r) > 2 else None, "Used": bool(u)}
+                for n, r, u in zip(res.names, res.residuals, res.used)]
+        self.show_table(rows, "Accuracy: " + json.dumps({k: (round(x, 4) if isinstance(x, float) else x) for k, x in res.stats.items() if not isinstance(x, dict)}))
+
+    def optimise_cloud(self):
+        if not self.project.adjustment or self.project.adjustment.model != "helmert3d":
+            QMessageBox.information(self, APP_NAME, "Run GCP adjust with the helmert3d model first.")
+            return
+        l = self.pick("cloud")
+        if l:
+            l.data.xyz = self.project.adjustment.transform.apply(l.data.xyz)
+            self.log("Point cloud transformed: " + json.dumps(self.project.adjustment.transform.describe()))
+            self.redraw()
+
+    def georef_image(self):
+        v = ParamDialog.ask(self, "Georeference image", [("img", "Image", "", "file"), ("gcp", "Pixel GCPs CSV (col,row,E,N)", "", "file"),
+                                                         ("model", "Model", "poly1", ["poly1", "poly2", "poly3", "tps"]), ("out", "Output GeoTIFF", "", "savefile")])
+        if not v or not v["img"]:
+            return
+        from ..core import georef
+        rows = np.loadtxt(v["gcp"], delimiter=",", skiprows=1, usecols=(0, 1, 2, 3))
+        self.run("Georeferencing", georef.georeference_raster, lambda p: self.log(f"Saved {p}"), v["img"], v["out"], rows.tolist(), self.crs, v["model"])
+
+    def auto_georef(self):
+        v = ParamDialog.ask(self, "Automatic georeferencing", [("img", "Image to georeference", "", "file"), ("ref", "Reference orthophoto (GeoTIFF)", "", "file"),
+                                                               ("model", "Model", "poly2", ["helmert", "affine", "poly2", "poly3"]), ("out", "Output GeoTIFF", "", "savefile")])
+        if not v or not v["img"]:
+            return
+        from ..core import georef
+        def work():
+            import cv2
+            import rasterio
+            img = cv2.cvtColor(cv2.imread(v["img"]), cv2.COLOR_BGR2RGB)
+            with rasterio.open(v["ref"]) as r:
+                ref = np.moveaxis(r.read([1, 2, 3]), 0, -1)
+                tr, crs = r.transform, r.crs.to_string()
+            p_img, p_ref, ratio = georef.auto_tie_points(img, ref)
+            xs, ys = tr * (p_ref[:, 0], p_ref[:, 1])
+            sel = np.linspace(0, len(p_img) - 1, min(len(p_img), 60)).astype(int)
+            gcps = [(p_img[i, 0], p_img[i, 1], xs[i], ys[i]) for i in sel]
+            georef.georeference_raster(v["img"], v["out"], gcps, crs, "poly2" if v["model"] in ("poly2", "poly3") else "poly1")
+            T, res = georef.auto_georeference(img, ref, tr, v["model"])
+            return res, len(p_img), ratio
+        self.run("Auto georeferencing", work, lambda r: self.log(f"{r[1]} tie points (inlier ratio {r[2]:.0%}); RMSE_H {r[0].stats['rmse_h']:.3f} m. Saved {v['out']}"))
+
+    # ================================================================ VECTORISE & PLANS
+    def crest_toe(self):
+        l = self.pick("surface")
+        v = l and ParamDialog.ask(self, "Crest / toe", [("slope", "Face slope ≥ (°)", 30.0, "float"), ("sigma", "Smoothing (cells)", 1.0, "float"),
+                                                         ("minlen", "Min line length (m)", 10.0, "float")])
+        if v:
+            from ..core.vectorize import crest_toe_lines
+            def done(r):
+                self.add_layer("Crest/Toe " + l.name, "vector", {"crest": r["crest"], "toe": r["toe"]})
+                self.log(f"{len(r['crest'])} crest and {len(r['toe'])} toe lines")
+            self.run("Crest / toe extraction", crest_toe_lines, done, l.data, v["slope"], v["sigma"], v["minlen"])
+
+    def spot_heights(self):
+        l = self.pick("surface")
+        v = l and ParamDialog.ask(self, "Spot heights", [("sp", "Spacing (m)", 20.0, "float")])
+        if v:
+            from ..core.vectorize import spot_heights
+            pts = spot_heights(l.data, v["sp"])
+            self._spots = pts
+            self.add_layer("Spot heights", "points", np.array([p[:3] for p in pts]))
+            self.show_table([{"E": p[0], "N": p[1], "Z": p[2], "Type": p[3]} for p in pts], f"{len(pts)} spot heights")
+
+    def ortho_classes(self):
+        l = self.pick("ortho")
+        if l:
+            from ..core.vectorize import classify_orthophoto
+            cls = classify_orthophoto(l.data["rgb"])
+            names = ["other", "water", "vegetation", "road/bare", "shadow"]
+            area_px = np.bincount(cls.ravel(), minlength=5)
+            self.show_table([{"Class": n, "Share %": float(a / cls.size * 100)} for n, a in zip(names, area_px)], "Orthophoto classes")
+
+    def render_plan(self):
+        surf = self.pick("surface")
+        if not surf:
+            return
+        from ..core import plan
+        v = ParamDialog.ask(self, "Surface plan", [("title", "Title", "Mine Surface Plan", "str"), ("mine", "Mine", self.project.mine, "str"),
+                                                   ("area", "Area", "", "str"), ("surveyor", "Surveyor", self.project.surveyor, "str"),
+                                                   ("date", "Date", __import__("datetime").date.today().isoformat(), "str"),
+                                                   ("drawing", "Drawing no.", "", "str"), ("paper", "Paper", "A3", list(plan.PAPER)),
+                                                   ("out", "Output (PNG/PDF)", str(Path.home() / "surface_plan.pdf"), "savefile")])
+        if not v:
+            return
+        cs = next((l.data for l in reversed(self.project.layers) if l.kind == "contours"), None)
+        feats = {}
+        for l in self.project.get("vector"):
+            for k, ls in l.data.items():
+                feats.setdefault(k, []).extend(ls)
+        ortho = next((l.data for l in self.project.layers if l.kind == "ortho"), None)
+        info = plan.PlanInfo(v["title"], v["mine"], v["area"], v["surveyor"], "", v["date"], v["drawing"], "A", self.crs)
+        self.run("Rendering plan", plan.render_plan, lambda p: self.log(f"Plan saved: {p}"), v["out"], surf.data, cs,
+                 ortho["rgb"] if ortho else None, ortho["extent"] if ortho else None, feats, self.project.gcps, info, v["paper"])
+
+    def export_plan_dxf(self):
+        out, _ = QFileDialog.getSaveFileName(self, "Export DXF", "surface_plan.dxf", "DXF (*.dxf)")
+        if not out:
+            return
+        from ..core import plan
+        cs = next((l.data for l in reversed(self.project.layers) if l.kind == "contours"), None)
+        feats = {}
+        for l in self.project.get("vector"):
+            for k, ls in l.data.items():
+                feats.setdefault(k, []).extend(ls)
+        plan.export_dxf(out, cs, feats, self.project.gcps, getattr(self, "_spots", None))
+        self.log(f"Saved {out}")
+
+    # ================================================================ REPORT
+    def build_report(self):
+        from ..core import report as R
+        v = ParamDialog.ask(self, "Survey report", [
+            ("title", "Title", "Drone & Scanner Survey Report", "str"), ("mine", "Mine", self.project.mine, "str"),
+            ("site", "Site / area", "", "str"), ("client", "Client", "", "str"), ("surveyor", "Surveyor", self.project.surveyor, "str"),
+            ("reg", "Registration no.", "", "str"), ("date", "Survey date", __import__("datetime").date.today().isoformat(), "str"),
+            ("equip", "Equipment (; separated)", "", "str"), ("out", "Save PDF", str(Path.home() / "survey_report.pdf"), "savefile")])
+        if not v:
+            return
+        rd = R.ReportData(title=v["title"], mine=v["mine"], site=v["site"], client=v["client"], surveyor=v["surveyor"],
+                          registration=v["reg"], survey_date=v["date"], crs=self.crs,
+                          equipment=[e.strip() for e in v["equip"].split(";") if e.strip()],
+                          gcp_adjustment=self.project.adjustment, surfaces=[l.data for l in self.project.get("surface") if not l.data.meta.get("cmap")],
+                          contour_sets=[l.data for l in self.project.get("contours")], volumes=self.project.volumes,
+                          lidar=[l.data.stats() for l in self.project.get("cloud")], gpu=self.gpu_info.summary())
+        self.run("Building report", R.build_pdf, lambda p: self.log(f"Report saved: {p}"), v["out"], rd)
+
+    def about(self):
+        QMessageBox.about(self, APP_NAME, f"<h2>{APP_NAME} {__version__}</h2><p>Mine survey software for drone photogrammetry, "
+                                          "LiDAR and laser scanners: surfaces, contours, volumes, georeferencing, plans and reports.</p>"
+                                          f"<p>Compute: {self.gpu_info.summary()}</p>")

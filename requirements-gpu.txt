@@ -1,0 +1,5 @@
+# Pick ONE that matches your GPU / driver:
+# NVIDIA, CUDA 12.x driver:
+cupy-cuda12x>=13.0
+# NVIDIA, CUDA 11.x driver:   cupy-cuda11x
+# AMD (ROCm) / Apple Silicon / Intel Arc: install PyTorch from https://pytorch.org

@@ -1,0 +1,126 @@
+# MapsDrone Suite
+
+**Mine survey software for drone photogrammetry, drone LiDAR and terrestrial / underground laser scanners.**
+
+MapsDrone Suite turns drone images and scanner point clouds into the products a mine surveyor needs:
+surface plans, DEM / DSM / DTM, orthophotos, contours, stockpile and pit volumes, cut/fill reports,
+tunnel profiles and a full accuracy report benchmarked against international standards.
+
+It is built for stockpiles, heap leach pads, waste dumps, tailings dams, water reservoirs and dams,
+open pits, mine infrastructure, buildings, underground tunnels and geological exploration trenches.
+
+![Main window](docs/images/main_window_dark.png)
+
+---
+
+## Features
+
+| Area | What it does |
+|---|---|
+| **Coordinate systems** | Every EPSG / ESRI system worldwide (PROJ database). Presets for Zimbabwe and southern Africa: **Arc 1950 / UTM 35S (EPSG:20935)** and **Arc 1950 / UTM 36S (EPSG:20936)** on the **Clarke 1880 (Arc)** ellipsoid, WGS 84 UTM 35S/36S, Cape, Hartebeesthoek94. Datum shifts WGS 84 ↔ Arc 1950 use the best PROJ transformation available. |
+| **GCP import** | Reads CSV / TXT / XYZ / Excel / ODM gcp_list. **Auto-detects** Name, Easting, Northing, Elevation, X / Y / Z, Lat / Lon and check-point columns from headers *or* from coordinate magnitudes. Handles the southern African **Y = Easting, X = Northing** convention, comma decimals, missing headers. Warns about duplicates, collinear or too few GCPs. |
+| **Georeferencing** | Least-squares 2D Helmert, affine, 2nd/3rd-order polynomial, thin-plate spline and **7-parameter 3D Helmert**, with automatic blunder rejection. **Automatic georeferencing** by SIFT feature matching + RANSAC against a reference orthophoto. **Accuracy optimisation** of point clouds and rasters to GCPs, with leave-one-out model selection. Automatic GCP target detection in photos (ArUco and square/cross mats). |
+| **Photogrammetry** | Reads drone EXIF/XMP (GNSS, RTK fix status, gimbal, GSD). Full processing (dense **point cloud, DSM, DTM, orthophoto, 3D mesh**) through **OpenDroneMap** via Docker or a NodeODM server, automatically using the CUDA image when an NVIDIA GPU is present. Built-in quick mosaic for field checks. |
+| **LiDAR & scanners** | LAS/LAZ 1.0-1.4, PLY, E57, XYZ. Statistical noise removal, voxel thinning, **SMRF ground classification** (ASPRS class 2), DSM / DTM, **ICP scan registration**, cloud-to-cloud change, **tunnel profiles with overbreak / underbreak**. |
+| **Surfaces** | **TIN** (linear and Clough-Tocher cubic), **IDW**, **ordinary kriging** with automatic variogram fitting (spherical / exponential / gaussian / linear). **Breaklines** honoured by every method. Despike, NaN-aware smoothing, gap filling, slope, hillshade. GeoTIFF (COG-ready) and ESRI ASCII export. |
+| **Contours** | From any surface (TIN, IDW, kriging, breaklines). Index / intermediate contours. **Cleaning and smoothing:** spike and pit removal, fragment and tiny-ring removal, spike-vertex removal, Douglas-Peucker, Chaikin or Gaussian smoothing. **Guaranteed no crossing contours**: smoothing is backed off automatically wherever it would make two lines cross, and every set is QC-checked (crossings = 0). DXF (with labels and layers) and GeoJSON export. |
+| **Volumes** | **Exact TIN prism** method (triangles split along the base so cut and fill are exact), **grid Simpson** and **grid average** methods computed side by side as a cross-check, **average end area** and **prismoidal** from cross sections. Bases: triangulated toe, best-fit plane, mean toe, lowest point, fixed level, or another surface. Cut/fill between two surveys, **auto-detection of stockpiles**, **elevation-area-capacity curves** for dams, TSFs and reservoirs, tonnage with density and swell factor. |
+| **Vectorisation & plans** | Crest and toe lines from slope breaks, stockpile footprints, spot heights, orthophoto classes (water, vegetation, roads). **Surface plan sheets** A4-A0 with coordinate grid, north arrow, scale bar, legend and title block. All layers to **DXF** (AutoCAD / Surpac / Datamine / Vulcan import). |
+| **Report** | PDF report: CRS and geodetic parameters (ISO 19111), acquisition, GCP residuals and accuracy to **ASPRS Positional Accuracy Standards Ed. 2 (2023)** and **NSSDA 95%** (FGDC-STD-007.3-1998), surfaces and kriging variogram, contour QC, volumes with method comparison and uncertainty, standards list and sign-off. |
+| **GPU** | Detects the installed GPU at start-up (NVIDIA via CuPy or PyTorch, AMD ROCm, Apple MPS, Intel XPU; OpenCL and nvidia-smi probing) and runs IDW, kriging and other heavy array work on it. Falls back to multi-threaded CPU. The status bar shows the active device. |
+| **Interface** | Office-style ribbon (Home, Photogrammetry, LiDAR & Scans, Surfaces, Contours, Volumes, Georeference, Vectorise & Plans, Reports, View), layer tree, properties, results table, log. Two high-contrast themes (**Midnight Mine** dark and **Daylight Survey** light), WCAG AA or better. All heavy jobs run in the background. |
+
+## Volume accuracy
+
+A synthetic cone (r = 20 m, h = 10 m, true volume 4,188.8 m³) is measured within **0.02 %** by all three methods
+(`tests/test_core.py::test_cone_volume_all_methods`). A tilted plane cut by a level base gives cut and fill exact to
+machine precision (`test_cut_fill_split_exact`).
+
+## Install and run
+
+**Windows:** install [Python 3.10+](https://www.python.org/downloads/) (tick *Add to PATH*), download this repository and double-click **`MapsDrone.bat`**.
+The first start creates a virtual environment and installs everything (and CuPy if an NVIDIA GPU is found).
+
+**Linux / macOS:**
+
+```bash
+./run.sh            # GUI
+./run.sh demo out/  # end-to-end demo: surfaces, contours, volumes, plan, PDF report
+```
+
+**Manual:**
+
+```bash
+pip install -r requirements.txt
+pip install cupy-cuda12x          # optional, NVIDIA GPU acceleration
+python -m mapsdrone               # GUI
+```
+
+**Full photogrammetry** needs [Docker Desktop](https://www.docker.com/products/docker-desktop/) (MapsDrone pulls `opendronemap/odm`, or `opendronemap/odm:gpu` on NVIDIA machines) or a NodeODM / WebODM server on your network (`pip install pyodm`).
+
+**Standalone Windows app:** `pip install pyinstaller && pyinstaller mapsdrone.spec`, or run the *CI* workflow manually on GitHub and download the `MapsDroneSuite-windows` artifact.
+
+## Command line
+
+```bash
+mapsdrone gpu                                         # detected compute device
+mapsdrone crs --search "Arc 1950"                     # search the worldwide CRS registry
+mapsdrone gcp control.csv --crs EPSG:20936            # auto-detect GCP columns
+mapsdrone surface cloud.laz --method kriging --cell 0.5 -o dtm.tif
+mapsdrone surface cloud.laz --product dsm --cell 0.1 -o dsm.tif
+mapsdrone contours dtm.tif --interval 1 --smooth 1.5 -o contours.dxf
+mapsdrone volume dsm.tif --toe toe.csv --base triangulated --density 1.8
+mapsdrone volume this_month.tif --base-dem last_month.tif
+mapsdrone lidar scan.laz --denoise --ground --slope 0.5 -o classified.laz
+mapsdrone odm images/ odm_project/ --quality high --gcp gcp_list.txt
+```
+
+## Typical workflows
+
+**Monthly stockpile survey (drone photogrammetry)**
+1. Home ▸ *GCPs* (choose Arc 1950 / UTM 35S or 36S in the CRS box first).
+2. Photogrammetry ▸ *Scan images* ▸ *Auto-tag GCPs* ▸ *Process full* (or *Load results* from an existing ODM/WebODM job).
+3. Georeference ▸ *GCP adjust* to check the accuracy; *Optimise cloud* if needed.
+4. Volumes ▸ *Auto-detect piles* or *Stockpile* with a toe polygon; enter density for tonnes.
+5. Contours ▸ *Contours*; Vectorise & Plans ▸ *Surface plan*; Reports ▸ *Survey report*.
+
+**Pit / dump reconciliation (LiDAR)**
+Import both surveys ▸ LiDAR ▸ *Ground (SMRF)* (slope 0.4-0.7 for pit walls) ▸ *DTM* ▸ Volumes ▸ *Cut / fill 2 surveys*.
+
+**Underground development**
+Import scans ▸ *Register (ICP)* ▸ *Tunnel profile* at each station for overbreak / underbreak against the design profile.
+
+**Tailings dam / water reservoir**
+Build the basin DTM ▸ Volumes ▸ *Storage curve* for the elevation-area-capacity table.
+
+## Project layout
+
+```
+mapsdrone/
+  core/crs.py            coordinate systems, Arc 1950 presets, transformations
+  core/gcp.py            GCP import with automatic column detection
+  core/georef.py         Helmert/affine/polynomial/TPS, blunder rejection, ASPRS/NSSDA statistics, auto georeferencing
+  core/photogrammetry.py EXIF/XMP, GSD, ODM/NodeODM, quick mosaic, GCP target detection, product optimisation
+  core/lidar.py          LAS/LAZ/PLY/E57, denoise, thin, SMRF ground, ICP, tunnel profiles
+  core/surface.py        TIN, IDW, kriging, breaklines, DEM/DSM/DTM, despike, smoothing, GeoTIFF
+  core/contours.py       contour tracing, cleaning, topology-safe smoothing, DXF/GeoJSON
+  core/volume.py         TIN prism, grid Simpson, end-area, stockpiles, cut/fill, storage curves
+  core/vectorize.py      crest/toe, stockpile footprints, spot heights, ortho classes
+  core/plan.py           plan sheets (PNG/PDF) and DXF
+  core/report.py         PDF survey report
+  core/gpu.py            GPU detection and array backend
+  ui/                    ribbon interface (PySide6)
+  cli.py                 command line
+tests/                   automated tests (pytest)
+```
+
+## Notes on standards
+
+Accuracy is reported as RMSE per the ASPRS Positional Accuracy Standards for Digital Geospatial Data, Edition 2 (2023),
+with NSSDA 95 % values for older specifications. ASPRS 2023 asks for independent check points (at least 30 for a full
+assessment): mark some GCPs as *Check* in the GCP file (a `Type` column with `Check`) and they are withheld from the
+adjustment and reported separately. LiDAR point density is compared to the USGS Lidar Base Specification quality levels.
+
+## Licence
+
+MIT. OpenDroneMap is a separate project (AGPL-3.0) run as an external program.
