@@ -121,7 +121,8 @@ def simulate_survey(out_dir, width_m=50, height_m=45, alt=45.0, gsd=0.03, img_w=
     cam = Camera(img_w, img_h, f, img_w / 2 - 0.5 + 3.2, img_h / 2 - 0.5 - 2.1, np.array(k, float), np.zeros(2), "sim")
     margin = 15.0
     tex_cell = gsd / 2
-    gcp_xy = np.column_stack([rng.uniform(6, width_m - 6, n_gcps), rng.uniform(6, height_m - 6, n_gcps)])
+    mx, my = min(6.0, width_m / 4), min(6.0, height_m / 4)
+    gcp_xy = np.column_stack([rng.uniform(mx, width_m - mx, n_gcps), rng.uniform(my, height_m - my, n_gcps)])
     tex = make_texture(width_m + 2 * margin, height_m + 2 * margin, tex_cell, gcp_xy + margin, seed)
     foot_w, foot_h = img_w * gsd, img_h * gsd
     dx, dy = foot_w * (1 - side), foot_h * (1 - front)

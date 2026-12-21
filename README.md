@@ -61,7 +61,17 @@ A synthetic cone (r = 20 m, h = 10 m, true volume 4,188.8 m³) is measured withi
 (`tests/test_core.py::test_cone_volume_all_methods`). A tilted plane cut by a level base gives cut and fill exact to
 machine precision (`test_cut_fill_split_exact`).
 
-## Install and run
+## Download (Windows)
+
+Go to **[Releases](https://github.com/lnty001/MapsDroneSuite/releases/latest)** and download either:
+
+- **`MapsDroneSuite-<version>-setup.exe`**: installer with Start-menu and desktop shortcuts, or
+- **`MapsDroneSuite-<version>-windows-portable.zip`**: no installation; unzip anywhere and run `MapsDroneSuite.exe`
+  (`MapsDroneCLI.exe` is the command-line version).
+
+Releases are built automatically by GitHub Actions (`.github/workflows/release.yml`) whenever a version tag such as `v1.1.1` is pushed.
+
+## Install and run (from source)
 
 **Windows:** install [Python 3.10+](https://www.python.org/downloads/) (tick *Add to PATH*), download this repository and double-click **`MapsDrone.bat`**.
 The first start creates a virtual environment and installs everything (and CuPy if an NVIDIA GPU is found).

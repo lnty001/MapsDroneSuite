@@ -1,11 +1,15 @@
-# PyInstaller spec: build a standalone Windows/Linux/macOS app
-#   pip install pyinstaller && pyinstaller mapsdrone.spec
+# PyInstaller spec: build the standalone app (folder with MapsDroneSuite.exe and MapsDroneCLI.exe)
+#   pip install pyinstaller && pyinstaller mapsdrone.spec --noconfirm
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 datas = collect_data_files("pyproj") + collect_data_files("rasterio") + collect_data_files("reportlab")
-hidden = collect_submodules("rasterio") + collect_submodules("laspy") + ["lazrs", "contourpy", "ezdxf"]
+datas += [("docs/images", "docs/images")]
+hidden = (collect_submodules("mapsdrone") + collect_submodules("rasterio") + collect_submodules("laspy")
+          + ["lazrs", "contourpy", "ezdxf", "openpyxl", "scipy.spatial", "scipy.ndimage", "scipy.linalg"])
 
-a = Analysis(["mapsdrone/__main__.py"], pathex=["."], datas=datas, hiddenimports=hidden)
+a = Analysis(["mapsdrone/__main__.py"], pathex=["."], datas=datas, hiddenimports=hidden,
+             excludes=["torch", "cupy", "tkinter"])
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="MapsDroneSuite", console=False)
-coll = COLLECT(exe, a.binaries, a.datas, name="MapsDroneSuite")
+gui = EXE(pyz, a.scripts, [], exclude_binaries=True, name="MapsDroneSuite", console=False)
+cli = EXE(pyz, a.scripts, [], exclude_binaries=True, name="MapsDroneCLI", console=True)
+coll = COLLECT(gui, cli, a.binaries, a.datas, name="MapsDroneSuite")

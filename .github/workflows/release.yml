@@ -1,0 +1,65 @@
+name: Release
+# Push a tag like v1.1.0 (or run manually) to build the Windows app and publish a GitHub release with:
+#   MapsDroneSuite-<ver>-setup.exe            Windows installer
+#   MapsDroneSuite-<ver>-windows-portable.zip  unzip and run MapsDroneSuite.exe, no install
+#   Source code (zip / tar.gz)                 added by GitHub automatically
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -r requirements.txt pyinstaller pytest
+      - name: Quick tests
+        run: python -m pytest -q tests -m "not slow"
+      - name: Build app
+        run: pyinstaller mapsdrone.spec --noconfirm
+      - name: Smoke test the built exe
+        shell: pwsh
+        run: |
+          dist\MapsDroneSuite\MapsDroneCLI.exe gpu
+          dist\MapsDroneSuite\MapsDroneCLI.exe crs --describe EPSG:20935
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item README.md, LICENSE dist\MapsDroneSuite\
+          Compress-Archive -Path dist\MapsDroneSuite -DestinationPath "release\MapsDroneSuite-$ver-windows-portable.zip"
+      - name: Installer
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" installer\MapsDroneSuite.iss
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: MapsDrone Suite ${{ env.TAG }}
+          generate_release_notes: true
+          body: |
+            **Downloads**
+            - `MapsDroneSuite-*-setup.exe`: Windows installer (Start menu and desktop shortcut).
+            - `MapsDroneSuite-*-windows-portable.zip`: no installation; unzip and run `MapsDroneSuite.exe` (command line: `MapsDroneCLI.exe`).
+            - Source code: zip / tar.gz below.
+
+            Windows 10/11 64-bit. The installed app runs on the CPU with all cores; for NVIDIA GPU acceleration run from source with `pip install cupy-cuda12x` (see README).
+          files: release/*
