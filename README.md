@@ -69,7 +69,7 @@ Go to **[Releases](https://github.com/lnty001/MapsDroneSuite/releases/latest)** 
 - **`MapsDroneSuite-<version>-windows-portable.zip`**: no installation; unzip anywhere and run `MapsDroneSuite.exe`
   (`MapsDroneCLI.exe` is the command-line version).
 
-Releases are built automatically by GitHub Actions (`.github/workflows/release.yml`) whenever a version tag such as `v1.1.1` is pushed.
+Releases are built automatically by GitHub Actions (`.github/workflows/release.yml`) whenever the version number in `mapsdrone/__init__.py` changes on `main`.
 
 ## Install and run (from source)
 

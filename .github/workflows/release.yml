@@ -1,16 +1,15 @@
 name: Release
-# Push a tag like v1.1.0 (or run manually) to build the Windows app and publish a GitHub release with:
+# Runs when the version in mapsdrone/__init__.py changes on main (or a v* tag is pushed, or run manually),
+# builds the Windows app and publishes a GitHub release v<version> with:
 #   MapsDroneSuite-<ver>-setup.exe            Windows installer
 #   MapsDroneSuite-<ver>-windows-portable.zip  unzip and run MapsDroneSuite.exe, no install
 #   Source code (zip / tar.gz)                 added by GitHub automatically
 on:
   push:
+    branches: [main]
+    paths: ["mapsdrone/__init__.py", ".github/workflows/release.yml", "mapsdrone.spec", "installer/**"]
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v1.1.0)"
-        required: true
 
 permissions:
   contents: write
@@ -18,10 +17,13 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+      - name: Version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path mapsdrone\__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
+          "TAG=v$v" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -53,6 +55,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
           name: MapsDrone Suite ${{ env.TAG }}
           generate_release_notes: true
           body: |
