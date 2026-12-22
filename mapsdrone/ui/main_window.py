@@ -16,6 +16,7 @@ from .. import APP_NAME, __version__
 from ..core import crs as CRSmod
 from ..core import gpu
 from ..core.project import Project
+from .analysis_tools import AnalysisTools, SectionView
 from .icons import PALETTE as C
 from .theme import THEMES, stylesheet
 from .widgets import MapCanvas, ParamDialog, Ribbon, RibbonGroup, Worker
@@ -34,7 +35,7 @@ def app_icon() -> QIcon:
     return ico
 
 
-class MainWindow(QMainWindow):
+class MainWindow(AnalysisTools, QMainWindow):
     def __init__(self, theme="Midnight Mine"):
         super().__init__()
         self.theme_name = theme
@@ -102,6 +103,8 @@ class MainWindow(QMainWindow):
         from .panels import PhotoGallery, ProgressPanel
         self.gallery = PhotoGallery()
         self.views.addTab(self.gallery, "Photos")
+        self.section_view = SectionView(THEMES[self.theme_name])
+        self.views.addTab(self.section_view, "Sections")
         self.views.currentChanged.connect(lambda i: self.refresh_3d() if i == 1 else None)
         v.addWidget(self.views, 1)
         self.progress_card = ProgressPanel()
@@ -376,6 +379,8 @@ class MainWindow(QMainWindow):
         g = R.group(p, "Output")
         g.add("Export\nCSV", "↧", C["volume"], self.export_results, "Save results table")
 
+        self._build_analysis_ribbon(R)
+
         # GEOREFERENCE
         p = R.page("Georeference")
         g = R.group(p, "Control")
@@ -452,6 +457,8 @@ class MainWindow(QMainWindow):
             self.redraw()
         if hasattr(self, "console"):
             self.console.set_theme(THEMES[name])
+        if hasattr(self, "section_view"):
+            self.section_view.set_theme(THEMES[name])
         if hasattr(self, "view3d"):
             self.view3d.set_background(tuple(int(THEMES[name]["canvas"][i:i + 2], 16) for i in (1, 3, 5)))
 
@@ -580,14 +587,19 @@ class MainWindow(QMainWindow):
             self.props.setItem(r, 1, QTableWidgetItem(f"{v:,.3f}" if isinstance(v, float) else str(v)))
 
     def _cursor(self, x, y):
-        z = ""
+        from ..core.terrain import sample_grid
+        z = value = ""
         for l in reversed(self.project.layers):
             if l.kind == "surface" and l.visible:
-                v = l.data.sample([x], [y])[0]
-                if np.isfinite(v):
+                derived = bool(l.data.meta.get("cmap"))     # slope, canopy height, indices... are not elevations
+                if (value if derived else z):
+                    continue
+                v = sample_grid(l.data, [x], [y])[0]
+                if np.isfinite(v) and derived:
+                    value = f"   {l.data.meta.get('analysis', l.name)}: {v:.3f} {l.data.meta.get('unit', '')}"
+                elif np.isfinite(v):
                     z = f"{v:.3f}"
-                    break
-        self.coord_lbl.setText(f"E {x:,.3f}   N {y:,.3f}   Z {z or '—'}   [{self.crs}]")
+        self.coord_lbl.setText(f"E {x:,.3f}   N {y:,.3f}   Z {z or '—'}{value}   [{self.crs}]")
 
     # ================================================================ drawing
     def redraw(self):
@@ -603,6 +615,7 @@ class MainWindow(QMainWindow):
             it = self.layers.topLevelItem(i)
             visible[it.data(0, Qt.UserRole)] = it.checkState(0) == Qt.Checked
         t = THEMES[self.theme_name]
+        top_derived = None
         for l in self.project.layers:
             l.visible = visible.get(l.name, True)
             if not l.visible:
@@ -611,8 +624,14 @@ class MainWindow(QMainWindow):
             if l.kind == "ortho":
                 ax.imshow(d["rgb"], extent=d["extent"], zorder=0)
             elif l.kind == "surface":
-                ax.imshow(d.z, extent=d.extent, cmap=d.meta.get("cmap", "terrain"), zorder=1, alpha=0.9)
-                if d.meta.get("cmap") is None:
+                derived = d.meta.get("cmap") is not None
+                hide = d.meta.get("hide_below")            # e.g. bare ground on a canopy model shows the map beneath
+                im = ax.imshow(d.z if hide is None else np.where(d.z < hide, np.nan, d.z), extent=d.extent, cmap=d.meta.get("cmap", "terrain"),
+                               zorder=2.5 if derived else 1, alpha=0.9,
+                               vmin=d.meta.get("vmin"), vmax=d.meta.get("vmax"))
+                if derived:
+                    top_derived, self._analysis_image = l, im
+                else:
                     ax.imshow(hillshade(d), extent=d.extent, cmap="gray", alpha=0.3, zorder=2)
             elif l.kind in ("cloud", "points"):
                 xyz = self.points_of(l)
@@ -631,15 +650,19 @@ class MainWindow(QMainWindow):
                     ax.plot(ln.xy[:, 0], ln.xy[:, 1], color=t["accent"] if ln.major else "#E9C46A", lw=1.1 if ln.major else 0.5, zorder=4)
             elif l.kind == "vector":
                 for layer, lines in d.items():
-                    col = {"crest": "#FF4D4D", "toe": "#4DA3FF", "stockpile": "#FF8FA3", "breakline": "#80ED99"}.get(layer, t["accent2"])
+                    col = {"crest": "#FF4D4D", "toe": "#4DA3FF", "stockpile": "#FF8FA3", "breakline": "#80ED99", "stream": "#3FA7FF",
+                           "crown": "#FFD166", "section": "#FF6BD6", "steep": "#FF2D2D", "catchment": "#00B4D8",
+                           "boundary": "#FFFFFF" if "Midnight" in self.theme_name else "#111111"}.get(layer, t["accent2"])
                     for xy in lines:
                         xy = np.asarray(xy)
-                        ax.plot(xy[:, 0], xy[:, 1], color=col, lw=1.4, zorder=5, ls="--" if layer == "toe" else "-")
+                        ax.plot(xy[:, 0], xy[:, 1], color=col, lw=0.8 if layer in ("crown", "stream") else 1.4, zorder=5, ls="--" if layer == "toe" else "-")
             elif l.kind == "gcps":
                 for p in d.points:
                     ax.plot(p.easting, p.northing, "^", color="#2EC4B6" if p.is_check else "#FF4D4D", mec="white", ms=8, zorder=6)
                     ax.annotate(p.name, (p.easting, p.northing), xytext=(5, 5), textcoords="offset points", color=t["text"], fontsize=7, zorder=6)
         self.map.finish()
+        if top_derived is not None:
+            self._colour_bar(top_derived)
         if had and xl != (0.0, 1.0):
             ax.set_xlim(xl)
             ax.set_ylim(yl)
@@ -715,6 +738,7 @@ class MainWindow(QMainWindow):
             self.project = Project(name=p.name, crs=p.crs, mine=p.mine, site=p.site, surveyor=p.surveyor,
                                    client=p.client, notes=p.notes)
             self.project.gcps, self.project.adjustment, self.project.volumes = p.gcps, p.adjustment, p.volumes
+            self.project.analyses = p.analyses
             self.layers.clear()
             self.view3d.origin = None
             self.view3d.extent = None
@@ -756,6 +780,9 @@ class MainWindow(QMainWindow):
             with rasterio.open(p) as src:
                 if src.count >= 3:
                     rgb = np.moveaxis(src.read([1, 2, 3], out_shape=(3, min(src.height, 3000), min(src.width, 3000) * src.width // max(src.width, 1))), 0, -1)
+                    if rgb.dtype != np.uint8:      # 16-bit / float multispectral images: stretch for display
+                        lo, hi = np.nanpercentile(rgb, [1, 99])
+                        rgb = (np.clip((np.nan_to_num(rgb) - lo) / max(hi - lo, 1e-9), 0, 1) * 255).astype(np.uint8)
                     b = src.bounds
                     return ("ortho", {"rgb": rgb, "extent": (b.left, b.right, b.bottom, b.top), "path": p})
             from ..core.surface import read_geotiff
@@ -1193,14 +1220,6 @@ class MainWindow(QMainWindow):
         from ..core.surface import fill_gaps
         self._surface_op("Fill gaps", lambda g, n: fill_gaps(g, n), [("n", "Max hole size (cells)", 200, "int")])
 
-    def slope_map(self):
-        from ..core.surface import slope_degrees
-        def f(g):
-            s = g.like(slope_degrees(g), g.name + " slope (°)")
-            s.meta["cmap"] = "magma"
-            return s
-        self._surface_op("Slope", f)
-
     def export_geotiff(self):
         l = self.pick("surface")
         if not l:
@@ -1513,6 +1532,7 @@ class MainWindow(QMainWindow):
                           equipment=[e.strip() for e in v["equip"].split(";") if e.strip()],
                           gcp_adjustment=self.project.adjustment, surfaces=[l.data for l in self.project.get("surface") if not l.data.meta.get("cmap")],
                           contour_sets=[l.data for l in self.project.get("contours")], volumes=self.project.volumes,
+                          analyses=self.project.analyses, maps=[l.data for l in self.project.get("surface") if l.data.meta.get("analysis") and l.visible],
                           lidar=[l.data.stats() for l in self.project.get("cloud")], gpu=self.gpu_info.summary())
         self.run("Building report", R.build_pdf, lambda p: self.log(f"Report saved: {p}"), v["out"], rd)
 

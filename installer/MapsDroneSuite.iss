@@ -1,6 +1,6 @@
 ; Inno Setup script: Windows installer for MapsDrone Suite (built by .github/workflows/release.yml)
 #ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "1.4.0"
 #endif
 [Setup]
 AppId={{6E0C2F4B-8B5D-4C1E-9A43-7D2F0B9E5A11}

@@ -90,7 +90,8 @@ class View3D(QWidget):
 
     def set_layers(self, layers):
         """layers: project Layer objects (kind cloud / surface / ortho / points), visible ones are drawn."""
-        self.layers = [l for l in layers if l.visible and l.kind in ("cloud", "surface", "ortho", "points")]
+        self.layers = [l for l in layers if l.visible and l.kind in ("cloud", "surface", "ortho", "points")
+                       and not (l.kind == "surface" and l.data.meta.get("cmap"))]      # slope, indices... are not elevations
         if self.origin is None or not self._has_content():
             self.origin = self._find_origin()
         self.rebuild()

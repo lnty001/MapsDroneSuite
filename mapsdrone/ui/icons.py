@@ -52,6 +52,21 @@ def make_icon(glyph: str, color: str = "#4EA8DE", size: int = 64) -> QIcon:
         p.drawEllipse(QPointF(s / 2, s / 2), s * .28, s * .28)
         p.drawLine(QPointF(s / 2, s * .15), QPointF(s / 2, s * .85))
         p.drawLine(QPointF(s * .15, s / 2), QPointF(s * .85, s / 2))
+    elif glyph == "#tree":
+        p.drawLine(QPointF(s * .5, s * .82), QPointF(s * .5, s * .55))
+        p.setBrush(c.darker(140))
+        p.drawEllipse(QPointF(s * .5, s * .4), s * .24, s * .22)
+    elif glyph == "#bench":
+        pts = [(.15, .8), (.32, .8), (.38, .6), (.52, .6), (.58, .4), (.72, .4), (.78, .2), (.88, .2)]
+        p.drawPolyline(QPolygonF([QPointF(s * x, s * y) for x, y in pts]))
+    elif glyph == "#profile":
+        p.drawPolyline(QPolygonF([QPointF(s * x, s * y) for x, y in ((.18, .6), (.33, .35), (.48, .55), (.65, .25), (.83, .5))]))
+        p.drawLine(QPointF(s * .18, s * .78), QPointF(s * .83, s * .78))
+    elif glyph == "#ratio":
+        p.setBrush(c.darker(140))
+        p.drawRect(QRectF(s * .22, s * .24, s * .56, s * .32))
+        p.setBrush(c)
+        p.drawRect(QRectF(s * .22, s * .62, s * .56, s * .14))
     elif glyph == "#doc":
         p.drawRect(QRectF(s * .28, s * .2, s * .44, s * .6))
         for y in (.35, .47, .59):

@@ -10,6 +10,10 @@ Examples
   mapsdrone lidar scan.laz --ground --denoise --thin 0.1 -o clean.laz
   mapsdrone process images/ out/ --gcp control.csv --quality high --crs EPSG:20935
   mapsdrone simulate sim/        (synthetic drone survey for testing the engine)
+  mapsdrone canopy dsm.tif dtm.tif -o chm.tif --trees trees.csv
+  mapsdrone terrain dtm.tif slope -o slope.tif          (slope, aspect, curvature, tpi, tri, roughness, flow, wetness, ponding)
+  mapsdrone index ortho.tif ExG -o exg.tif
+  mapsdrone pit dtm.tif --sectors 12
   mapsdrone demo out/
 """
 from __future__ import annotations
@@ -51,6 +55,17 @@ def main(argv=None):
     o.add_argument("--ortho-cell", type=float); o.add_argument("--dsm-cell", type=float)
     m = sub.add_parser("simulate", help="write a synthetic drone survey (images with EXIF + GCP file)")
     m.add_argument("out"); m.add_argument("--width", type=float, default=30.0); m.add_argument("--height", type=float, default=25.0)
+    ca = sub.add_parser("canopy", help="canopy height model, trees and crowns from a DSM and a DTM")
+    ca.add_argument("dsm"); ca.add_argument("dtm"); ca.add_argument("--cell", type=float); ca.add_argument("--min-height", type=float, default=2.0)
+    ca.add_argument("--trees", help="write the tree list to this CSV"); ca.add_argument("-o", "--out", required=True)
+    t = sub.add_parser("terrain", help="surface analysis map"); t.add_argument("dem")
+    t.add_argument("map", choices=["slope", "aspect", "curvature", "tpi", "tri", "roughness", "flow", "wetness", "ponding"])
+    t.add_argument("--cell", type=float); t.add_argument("-o", "--out", required=True)
+    ix = sub.add_parser("index", help="vegetation, mineral or water index from an orthophoto"); ix.add_argument("ortho"); ix.add_argument("name")
+    ix.add_argument("--bands", help="e.g. red=1,green=2,blue=3,nir=4 (detected when left out)"); ix.add_argument("--threshold", type=float)
+    ix.add_argument("-o", "--out", required=True)
+    pt = sub.add_parser("pit", help="bench, inter-ramp and overall angles all round a pit"); pt.add_argument("dem")
+    pt.add_argument("--sectors", type=int, default=12); pt.add_argument("--face-angle", type=float, default=35.0)
     d = sub.add_parser("demo"); d.add_argument("out")
     a = ap.parse_args(argv)
 
@@ -139,6 +154,39 @@ def main(argv=None):
         from .sfm.simulate import simulate_survey
         simulate_survey(a.out, a.width, a.height)
         print(f"Synthetic survey written to {a.out}")
+    elif a.cmd == "canopy":
+        from .core import canopy as K, surface as S
+        chm = K.canopy_height_model(S.read_geotiff(a.dsm), S.read_geotiff(a.dtm), a.cell)
+        trees = K.detect_trees(chm, a.min_height)["trees"]
+        S.write_geotiff(chm, a.out)
+        if a.trees and trees:
+            import csv
+            with open(a.trees, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=list(trees[0]))
+                w.writeheader()
+                w.writerows(trees)
+        for r in K.canopy_summary(chm, trees, a.min_height)[0]:
+            print(f"{r['Canopy statistic']:45s} {r['Value']:,.2f}")
+    elif a.cmd == "terrain":
+        from .core import surface as S, terrain as T
+        g = S.read_geotiff(a.dem)
+        if a.map in ("flow", "wetness", "ponding"):
+            out = T.drainage(T.limit_cells(g, a.cell))[{"flow": "catchment_m2"}.get(a.map, a.map)]
+        else:
+            out = getattr(T, a.map)(T.limit_cells(g, a.cell))
+        S.write_geotiff(out, a.out)
+        print(json.dumps({"map": out.meta["analysis"], "unit": out.meta["unit"], **out.stats()}, indent=2, ensure_ascii=False))
+    elif a.cmd == "index":
+        from .core import indices as I, surface as S
+        if a.name not in I.INDICES:
+            ap.error(f"unknown index {a.name}; choose from {', '.join(I.INDICES)}")
+        bands = {k: int(n) for k, n in (q.split("=") for q in a.bands.split(","))} if a.bands else I.guess_bands(a.ortho)
+        g = I.compute(a.name, *I.load_bands(a.ortho, bands))
+        S.write_geotiff(g, a.out)
+        print(json.dumps(I.threshold_area(g, a.threshold), indent=2, ensure_ascii=False))
+    elif a.cmd == "pit":
+        from .core import mining as M, surface as S
+        print(json.dumps(M.pit_sectors(S.read_geotiff(a.dem), a.sectors, face_angle=a.face_angle)["rows"], indent=2, ensure_ascii=False))
     elif a.cmd == "demo":
         run_demo(a.out)
     return 0

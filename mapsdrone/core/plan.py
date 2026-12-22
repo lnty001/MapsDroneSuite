@@ -87,7 +87,7 @@ def render_plan(path, grid: S.Grid | None = None, contours=None, ortho=None, ort
                 ax.text(*ln.xy[m], f"{ln.level:g}", fontsize=5, rotation=ang, ha="center", va="center", color="#5a2a05",
                         bbox=dict(fc="white", ec="none", pad=0.3, alpha=0.8), zorder=4)
     colors = {"crest": "#d00000", "toe": "#0050d0", "boundary": "#000000", "road": "#555555", "water": "#0077be",
-              "stockpile": "#8b008b"}
+              "stockpile": "#8b008b", "crown": "#2e7d32", "stream": "#1e88e5", "catchment": "#00838f", "section": "#c2185b", "steep": "#ff0000"}
     for layer, lines in (features or {}).items():
         for xy in lines:
             xy = np.asarray(xy)
@@ -138,7 +138,9 @@ def render_plan(path, grid: S.Grid | None = None, contours=None, ortho=None, ort
     items = [("line", "Index contour", "#7a3b0c", "-", 1.2), ("line", "Intermediate contour", "#c07a3c", "-", 0.6)]
     present = set((features or {}).keys())
     for key, lbl, col, ls in (("crest", "Crest", "#d00000", "-"), ("toe", "Toe", "#0050d0", "--"), ("boundary", "Boundary", "#000000", "-"),
-                              ("road", "Road", "#555555", "-"), ("water", "Water", "#0077be", "-"), ("stockpile", "Stockpile", "#8b008b", "-")):
+                              ("road", "Road", "#555555", "-"), ("water", "Water", "#0077be", "-"), ("stockpile", "Stockpile", "#8b008b", "-"), ("crown", "Tree crown", "#2e7d32", "-"),
+                              ("stream", "Drainage channel", "#1e88e5", "-"), ("catchment", "Catchment", "#00838f", "-"),
+                              ("section", "Section line", "#c2185b", "-"), ("steep", "Road over grade limit", "#ff0000", "-")):
         if key in present or key in ("crest", "toe", "boundary"):
             items.append(("line", lbl, col, ls, 1.0))
     if gcps is not None:
