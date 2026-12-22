@@ -112,7 +112,9 @@ def write_jpeg(path, img, lat, lon, alt, focal_mm, model="FC6310", make="DJI", r
 
 
 def simulate_survey(out_dir, width_m=50, height_m=45, alt=45.0, gsd=0.03, img_w=1200, img_h=900, front=0.75, side=0.65,
-                    k=(-0.06, 0.012, 0.0), gnss_noise=0.03, n_gcps=8, seed=1, crs="EPSG:20935"):
+                    k=(-0.06, 0.012, 0.0), gnss_noise=0.03, n_gcps=8, seed=1, crs="EPSG:20935",
+                    rtk=True, gnss_lag=0.0):
+    """gnss_lag: GNSS position offset along the flight direction in metres (shutter / GNSS timing lag)."""
     from ..core.crs import transform
     out = Path(out_dir)
     (out / "images").mkdir(parents=True, exist_ok=True)
@@ -141,9 +143,10 @@ def simulate_survey(out_dir, width_m=50, height_m=45, alt=45.0, gsd=0.03, img_w=
         pose = Pose.from_center(R, C)
         img = render_shifted(cam, pose, tex, tex_cell, height_m, margin)
         g = C + rng.normal(0, [gnss_noise, gnss_noise, gnss_noise * 2])
+        g[:2] += gnss_lag * np.array([np.sin(np.radians(yaw)), np.cos(np.radians(yaw))])
         lon, lat = transform(E0 + g[0], N0 + g[1], src=crs, dst="EPSG:4326")
         p = out / "images" / f"DJI_{i + 1:04d}.JPG"
-        write_jpeg(p, img, float(lat), float(lon), float(g[2]), f * 13.2 / img_w, yaw=yaw)
+        write_jpeg(p, img, float(lat), float(lon), float(g[2]), f * 13.2 / img_w, yaw=yaw, rtk=rtk)
         files.append(p)
     gz = terrain(gcp_xy[:, 0], gcp_xy[:, 1])
     with open(out / "gcps.csv", "w") as fh:

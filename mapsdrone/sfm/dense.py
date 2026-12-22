@@ -22,7 +22,7 @@ from ..core import gpu
 
 @dataclass
 class DenseView:
-    gray: np.ndarray      # float32 image (working resolution)
+    gray: np.ndarray      # uint8 grey image (working resolution); 4x less memory than float
     cam: object           # Camera scaled to working resolution
     pose: object          # Pose in local frame
     center: np.ndarray
@@ -110,7 +110,8 @@ def _sweep(ops, views, grays, X, Y, zbase, offsets, patch, topk):
         for v, g, (A, B) in zip(views, grays, setup):
             u, w = _project_dev(v, A, B, Z)
             h, wd = v.gray.shape
-            S.append(cv2.remap(g, u, w, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0))
+            smp = cv2.remap(g, u, w, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            S.append(cv2.multiply(smp, 1.0 / 255.0, dtype=cv2.CV_32F) if v.gray.dtype == np.uint8 else smp)
             inside = cv2.bitwise_and(cv2.inRange(u, 0, wd - 1.001), cv2.inRange(w, 0, h - 1.001))
             M.append(cv2.multiply(inside, 1.0 / 255, dtype=cv2.CV_32F))
         Iref = None
@@ -167,51 +168,57 @@ def _winner(scores, offsets):
     return offsets[k] + np.clip(frac, -0.5, 0.5) * step, best
 
 
+class Cancelled(Exception):
+    """Raised through a progress callback to stop processing."""
+
+
 def dense_dsm(views, x0, y0, cell, nr, nc, zinit, zrange, gsd, patch=5, topk=3, min_score=0.45,
-              tile=384, log=print, progress=None, workers=None, use_gpu=None):
+              tile=384, log=print, progress=None, workers=None, use_gpu=None, mask=None):
     """Compute a DSM by coarse-to-fine plane sweep, tiles processed in parallel.
 
     zinit: (nr,nc) initial surface (from sparse points), zrange: +/- search half-range in metres.
+    mask: optional (nr,nc) bool, cells to compute (others stay empty; tiles without any are skipped).
+    The GPU (OpenCL) is used only when a quick benchmark shows it is faster than the CPU here.
     Returns (Z, score) arrays.
     """
     import os
     import threading
+    import time
+    from collections import OrderedDict
     from concurrent.futures import ThreadPoolExecutor
-    ops = _Ops(use_gpu)
-    log(f"Dense matching on {'GPU (OpenCL)' if ops.ocl else 'CPU'}")
     Z = np.full((nr, nc), np.nan, np.float32)
     SC = np.full((nr, nc), np.nan, np.float32)
     centers = np.array([v.center for v in views])
-    from collections import OrderedDict
-    grays_dev = OrderedDict()
     lock = threading.Lock()
-    # keep at most ~40 % of the GPU memory for cached images (least recently used are released)
+    stop = threading.Event()
+    state = {"ops": _Ops(False), "cache": OrderedDict()}
     mem_mb = gpu.detect().memory_mb or 4096
-    max_cached = max(12, int(0.4 * mem_mb * 2**20 / max(views[0].gray.nbytes, 1)))
+    max_cached = max(12, int(0.3 * mem_mb * 2**20 / max(views[0].gray.nbytes, 1)))
 
     def gray(vi):
+        ops = state["ops"]
         if not ops.ocl:
             return views[vi].gray
         with lock:
-            if vi in grays_dev:
-                grays_dev.move_to_end(vi)
+            c = state["cache"]
+            if vi in c:
+                c.move_to_end(vi)
             else:
-                grays_dev[vi] = ops.up(views[vi].gray)
-                while len(grays_dev) > max_cached:
-                    grays_dev.popitem(last=False)
-            return grays_dev[vi]
+                c[vi] = cv2.UMat(views[vi].gray)
+                while len(c) > max_cached:
+                    c.popitem(last=False)
+            return c[vi]
 
-    tiles = [(r, c) for r in range(0, nr, tile) for c in range(0, nc, tile)]
-
-    def run_tile(rc):
-        r0, c0 = rc
-        r1, c1 = min(r0 + tile, nr), min(c0 + tile, nc)
+    def tile_job(r0, c0, size, ops):
+        r1, c1 = min(r0 + size, nr), min(c0 + size, nc)
+        if mask is not None and not mask[r0:r1, c0:c1].any():
+            return None
         xs = x0 + (np.arange(c0, c1) + 0.5) * cell
         ys = y0 - (np.arange(r0, r1) + 0.5) * cell
         X, Y = np.meshgrid(xs, ys)
         zb = zinit[r0:r1, c0:c1].astype(np.float64)
         if not np.isfinite(zb).any():
-            return
+            return None
         zb = np.where(np.isfinite(zb), zb, np.nanmedian(zb))
         zm = float(np.nanmedian(zb))
         sel = []
@@ -221,11 +228,11 @@ def dense_dsm(views, x0, y0, cell, nr, nc, zinit, zrange, gsd, patch=5, topk=3, 
             if inside.mean() > 0.02:
                 sel.append(vi)
         if len(sel) < 2:
-            return
+            return None
         cx, cy = xs.mean(), ys.mean()
         sel = sorted(sel, key=lambda i: (centers[i, 0] - cx) ** 2 + (centers[i, 1] - cy) ** 2)[:10]
         vs = [views[i] for i in sel]
-        gs = [gray(i) for i in sel]
+        gs = [gray(i) for i in sel] if ops.ocl else [views[i].gray for i in sel]
         # coarse pass at 1/4 resolution over the full search range
         f = 4
         Xc, Yc = X[::f, ::f], Y[::f, ::f]
@@ -244,20 +251,76 @@ def dense_dsm(views, x0, y0, cell, nr, nc, zinit, zrange, gsd, patch=5, topk=3, 
         dzf, best = _winner(sf, offs_f)
         z = zc_up + dzf
         z[best < min_score] = np.nan
-        Z[r0:r1, c0:c1] = z
-        SC[r0:r1, c0:c1] = best
+        if mask is not None:
+            z[~mask[r0:r1, c0:c1]] = np.nan
+        return r0, r1, c0, c1, z, best
 
-    n_workers = workers or (2 if ops.ocl else max(1, min(8, (os.cpu_count() or 2) // 2)))
-    done = 0
-    with ThreadPoolExecutor(n_workers) as ex:
+    tiles = [(r, c) for r in range(0, nr, tile) for c in range(0, nc, tile)]
+    if mask is not None:
+        tiles = [(r, c) for r, c in tiles if mask[r:r + tile, c:c + tile].any()]
+    if not tiles:
+        return Z, SC
+
+    # ---- choose the device: time one representative tile on CPU and (if present) GPU
+    want_gpu = gpu.opencl_enabled() if use_gpu is None else use_gpu
+    if want_gpu:
+        probe = tiles[len(tiles) // 2]
+        try:
+            t = time.time()
+            tile_job(probe[0], probe[1], 128, _Ops(False))
+            t_cpu = time.time() - t
+            g_ops = _Ops(True)
+            tile_job(probe[0], probe[1], 64, g_ops)          # warm-up: OpenCL kernels compile once
+            t = time.time()
+            tile_job(probe[0], probe[1], 128, g_ops)
+            t_gpu = time.time() - t
+            n_cpu = max(1, min(8, (os.cpu_count() or 2) // 2))
+            if use_gpu or t_gpu < t_cpu / n_cpu:
+                state["ops"] = g_ops
+            log(f"Dense matching device test: CPU {t_cpu:.2f} s/tile on {n_cpu} threads, GPU {t_gpu:.2f} s/tile "
+                f"-> using {'GPU (OpenCL)' if state['ops'].ocl else 'CPU'}")
+        except Exception as exc:  # driver problem: stay on the CPU
+            log(f"GPU dense matching unavailable ({type(exc).__name__}: {exc}); using the CPU")
+            state["ops"] = _Ops(False)
+    ops = state["ops"]
+    n_workers = workers or (1 if ops.ocl else max(1, min(8, (os.cpu_count() or 2) // 2)))
+    log(f"Dense matching on {'GPU (OpenCL)' if ops.ocl else f'CPU, {n_workers} parallel tiles'}: "
+        f"{len(tiles)} tiles of {tile} x {tile} cells")
+
+    def run_tile(rc):
+        if stop.is_set():
+            return None
+        res = tile_job(rc[0], rc[1], tile, ops)
+        if res is not None:
+            r0, r1, c0, c1, z, best = res
+            Z[r0:r1, c0:c1] = z
+            SC[r0:r1, c0:c1] = best
+        return True
+
+    t0 = time.time()
+    done, next_log = 0, 0.1
+    ex = ThreadPoolExecutor(n_workers)
+    try:
         for _ in ex.map(run_tile, tiles):
             done += 1
+            frac = done / len(tiles)
             if progress:
-                progress(done, len(tiles))
-    grays_dev.clear()
+                progress(done, len(tiles))          # may raise Cancelled
+            if frac >= next_log or done == len(tiles):
+                el = time.time() - t0
+                left = el / frac * (1 - frac)
+                log(f"  dense matching {frac * 100:.0f}% ({done}/{len(tiles)} tiles), "
+                    f"elapsed {el / 60:.1f} min, about {left / 60:.1f} min left")
+                next_log = np.floor(frac * 10 + 1) / 10
+    except BaseException:
+        stop.set()
+        raise
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True)
+        state["cache"].clear()
     # clean: median filter of valid cells, remove isolated outliers
-    filled = np.where(np.isfinite(Z), Z, np.nanmedian(Z))
-    med = ndimage.median_filter(filled, 5)
+    filled = np.where(np.isfinite(Z), Z, np.nanmedian(Z)).astype(np.float32)
+    med = cv2.medianBlur(filled, 5)
     bad = np.isfinite(Z) & (np.abs(Z - med) > max(5 * gsd, 0.15))
     Z[bad] = np.nan
     return Z, SC

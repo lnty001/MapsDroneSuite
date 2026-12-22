@@ -48,6 +48,9 @@ def _log_default(msg):
     print(msg, flush=True)
 
 
+from .dense import Cancelled  # noqa: E402
+
+
 def run_pipeline(images_dir, out_dir, opts: PhotogrammetryOptions | None = None, gcps=None, log=_log_default, progress=None):
     """Process a folder of drone images. Returns a dict of product paths and statistics.
 
@@ -67,6 +70,9 @@ def run_pipeline(images_dir, out_dir, opts: PhotogrammetryOptions | None = None,
     tee(f"==== MapsDrone {__import__('mapsdrone').__version__} | {platform.platform()} | {os.cpu_count()} CPU threads ====")
     try:
         return _run(images_dir, out, opts, gcps, tee, progress)
+    except Cancelled:
+        tee("Processing cancelled by the user")
+        raise
     except MemoryError:
         tee("ERROR: out of memory. Use a lower quality setting or close other programs.")
         fh.write(traceback.format_exc())
@@ -84,12 +90,25 @@ def _run(images_dir, out, opts, gcps, log, progress):
     opts = opts or PhotogrammetryOptions()
     t0 = time.time()
     feat_dim, dense_scale, cell_gsd = QUALITY[opts.quality]
-    stage = lambda name, frac: progress and progress(name, frac)
+    stage_times = []          # [(name, seconds)]
+    cur = {"name": None, "t": time.time()}
+
+    def stage(name, frac):
+        if name != cur["name"]:
+            now = time.time()
+            if cur["name"]:
+                stage_times.append((cur["name"], now - cur["t"]))
+            cur["name"], cur["t"] = name, now
+        if progress:
+            progress(name, frac)
     log(f"MapsDrone photogrammetry engine | compute: {gpu.detect().summary()} | quality {opts.quality}")
 
     # 1. images and cameras ---------------------------------------------------------
     paths = [Path(p) for p in opts.images] or sorted(p for p in Path(images_dir).rglob("*") if p.suffix.lower() in P.IMAGE_EXT)
-    infos = [P.read_image_info(p) for p in paths]
+    infos = []
+    for k, p in enumerate(paths):
+        infos.append(P.read_image_info(p))
+        stage("Reading images", (k + 1) / max(len(paths), 1))
     if len(infos) < 3:
         raise ValueError("At least 3 overlapping images are required")
     groups, cam_of, cams = {}, [], []
@@ -100,6 +119,7 @@ def _run(images_dir, out, opts, gcps, log, progress):
             cams.append(camera_from_exif(inf, max_dim=feat_dim))
         cam_of.append(groups[key])
     cam_of = np.array(cam_of)
+    cameras_initial = [c.to_dict() for c in cams]
     log(f"{len(infos)} images, {len(cams)} camera model(s): " + "; ".join(c.name for c in cams))
 
     # GNSS -> project CRS, local frame
@@ -142,6 +162,18 @@ def _run(images_dir, out, opts, gcps, log, progress):
             info = sfm.bundle("full", gps_sigma=gsig_all, max_nfev=50)
             sfm.retriangulate()
         use = [i for i in reg if np.isfinite(gps_local[i]).all()]
+        # systematic GNSS offset along the flight direction (camera trigger / GNSS timing lag) shows as
+        # alternating errors on back-and-forth flight lines: estimate it, correct the positions, re-adjust
+        lag = _along_track_offset(gps_local, {i: sfm.rec.poses[i].center for i in use}, [str(p) for p in paths])
+        if lag is not None:
+            a, before, after, dirs = lag
+            log(f"GNSS timing offset along the flight lines: {a:+.2f} m (position RMS {before:.2f} -> {after:.2f} m); corrected")
+            for i, d in dirs.items():
+                gps_local[i, :2] += a * d
+            stats["gnss_along_track_offset_m"] = round(float(a), 3)
+            for _ in range(2):
+                info = sfm.bundle("full", gps_sigma=gsig_all, max_nfev=50)
+                sfm.retriangulate()
         res = np.array([sfm.rec.poses[i].center - gps_local[i] for i in use])
         stats["gnss_residual_rms_m"] = np.sqrt(np.mean(res ** 2, 0)).round(4).tolist()
         log(f"Georeferenced to GNSS ({opts.crs}); camera position RMS E/N/Z {stats['gnss_residual_rms_m']} m, "
@@ -155,6 +187,7 @@ def _run(images_dir, out, opts, gcps, log, progress):
 
     # 5. ground control ---------------------------------------------------------------
     if gcps is not None and len(gcps.points):
+        stage("Ground control", 0)
         gstats = _apply_gcps(sfm, gcps, origin, paths, feats, opts, log)
         stats["gcp"] = gstats
 
@@ -176,21 +209,31 @@ def _run(images_dir, out, opts, gcps, log, progress):
     lidar.write_las(lidar.PointCloud(sparse + origin, rec.colors, crs=opts.crs, name="sparse"), out / "sparse_cloud.laz")
 
     # 6. dense matching -----------------------------------------------------------------
-    stage("Dense matching", 0)
+    stage("Loading images for dense matching", 0)
     from .dense import DenseView, dense_dsm
-    views, colors = [], []
-    for i in reg:
+    import cv2
+    from concurrent.futures import ThreadPoolExecutor
+
+    def prep(i):
         img, s0 = F.load_image(paths[i])
-        s = dense_scale * (cams[cam_of[i]].width / img.shape[1])  # cams are at feature resolution
-        cam_full = scaled(cams[cam_of[i]], img.shape[1] / cams[cam_of[i]].width)
+        cam_full = scaled(cams[cam_of[i]], img.shape[1] / cams[cam_of[i]].width)   # cams are at feature resolution
         if dense_scale < 1:
-            import cv2
             img = cv2.resize(img, (round(img.shape[1] * dense_scale), round(img.shape[0] * dense_scale)), interpolation=cv2.INTER_AREA)
         cam_d = scaled(cam_full, img.shape[1] / cam_full.width)
-        import cv2
-        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-        views.append(DenseView(gray, cam_d, rec.poses[i], rec.poses[i].center))
-        colors.append(img)
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)                    # uint8: 4x less memory than float
+        ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        return DenseView(gray, cam_d, rec.poses[i], rec.poses[i].center), jpg.tobytes(), float(np.median(gray))
+
+    views, colors, lum = [], [], []
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 2)) as ex:
+        for k, (v, jpg, l) in enumerate(ex.map(prep, reg)):
+            views.append(v)
+            colors.append(jpg)
+            lum.append(l)
+            stage("Loading images for dense matching", (k + 1) / len(reg))
+    colors = _JpegImages(colors)
+    mem = sum(v.gray.nbytes for v in views) + sum(len(c) for c in colors.data)
+    log(f"Dense images: {len(views)} at {views[0].gray.shape[1]} x {views[0].gray.shape[0]} px, {mem / 2**30:.2f} GB in memory")
     depth = np.median([np.median((sparse @ v.pose.R.T + v.pose.t)[:, 2]) for v in views[:: max(1, len(views) // 10)]])
     gsd = float(depth / np.median([v.cam.f for v in views]))
     cell = opts.dsm_cell or max(gsd * cell_gsd, 0.01)
@@ -200,17 +243,19 @@ def _run(images_dir, out, opts, gcps, log, progress):
     log(f"Dense matching: GSD {gsd * 100:.1f} cm, DSM cell {cell * 100:.1f} cm, grid {nc} x {nr}")
     from ..core.surface import Grid, make_surface, grid_frame
     zi = _sparse_surface(sparse, x0, y0, cell, nr, nc)
-    zrange = opts.zrange or float(np.clip(4 * np.nanstd(sparse[:, 2] - _sample(zi, sparse, x0, y0, cell)), 1.0, 8.0))
-    Z, score = dense_dsm(views, x0, y0, cell, nr, nc, zi, zrange, gsd, min_score=opts.min_score, log=log,
-                         progress=lambda a, b: stage("Dense matching", a / b))
     cover = _coverage(views, x0, y0, cell, nr, nc, float(np.nanmedian(zi)))
     need = 3 if (cover >= 3).mean() > 0.5 * (cover >= 2).mean() else 2
-    Z[cover < need] = np.nan          # block edges seen by too few photos give unreliable heights
+    area_mask = cover >= need          # block edges seen by too few photos give unreliable heights
+    del cover
+    log(f"Area covered by {need}+ photos: {area_mask.mean() * 100:.0f}% of the grid ({area_mask.sum() * cell * cell / 1e4:.2f} ha)")
+    zrange = opts.zrange or float(np.clip(4 * np.nanstd(sparse[:, 2] - _sample(zi, sparse, x0, y0, cell)), 1.0, 8.0))
+    Z, score = dense_dsm(views, x0, y0, cell, nr, nc, zi, zrange, gsd, min_score=opts.min_score, log=log, mask=area_mask,
+                         progress=lambda a, b: stage("Dense matching", a / b))
     dsm = Grid(Z.astype(float), x0, y0, cell, opts.crs, "DSM", {"method": "MapsDrone multi-view plane sweep", "product": "DSM"})
     from ..core.surface import fill_gaps
     dsm = fill_gaps(dsm, 400)
     dsm.name = "DSM"
-    log(f"DSM: {np.isfinite(dsm.z).mean() * 100:.1f}% of grid filled, median NCC {np.nanmedian(score):.2f}")
+    log(f"DSM: {np.isfinite(dsm.z)[area_mask].mean() * 100:.1f}% of the covered area filled, median NCC {np.nanmedian(score):.2f}")
 
     # 7. orthophoto ---------------------------------------------------------------------
     stage("Orthophoto", 0)
@@ -224,10 +269,19 @@ def _run(images_dir, out, opts, gcps, log, progress):
         zfull = zfull[tuple(idx)]
         zs = ndimage.uniform_filter(zfull, 9)
         zfull[holes] = zs[holes]
-    rgba = true_ortho(colors, views, zfull, x0, y0, cell, ocell, progress=lambda a, b: stage("Orthophoto", a / b))
+    rgba = true_ortho(colors, views, zfull, x0, y0, cell, ocell, progress=lambda a, b: stage("Orthophoto", a / b),
+                      gains=[float(np.clip(np.median(lum) / max(l, 1), 0.7, 1.4)) for l in lum])
 
     # 8. dense point cloud (coloured from ortho), DTM -------------------------------------
+    stage("Point cloud", 0)
     m = np.isfinite(dsm.z)
+    # very large blocks: keep at most ~30 million points (still hundreds of points per m2)
+    pstep = int(np.ceil(np.sqrt(m.sum() / 30e6))) if m.sum() > 30e6 else 1
+    if pstep > 1:
+        sub = np.zeros_like(m)
+        sub[::pstep, ::pstep] = True
+        m &= sub
+        log(f"Dense point cloud thinned to every {pstep}th DSM cell ({m.sum():,} points)")
     rr, cc = np.nonzero(m)
     X = x0 + (cc + 0.5) * cell
     Y = y0 - (rr + 0.5) * cell
@@ -266,9 +320,38 @@ def _run(images_dir, out, opts, gcps, log, progress):
         lidar.write_las(pc, out / "point_cloud.laz")
     products["sparse_cloud"] = str(out / "sparse_cloud.laz")
     products["cameras"] = str(out / "cameras.json")
-    stats.update(gsd_m=gsd, dsm_cell_m=cell, ortho_cell_m=ocell, dense_points=int(len(pc)),
-                 dsm_fill_pct=float(np.isfinite(dsm.z).mean() * 100), seconds=round(time.time() - t0, 1),
+    stats.update(gsd_m=gsd, native_gsd_m=gsd * dense_scale, dsm_cell_m=cell, ortho_cell_m=ocell, dense_points=int(len(pc)),
+                 dsm_fill_pct=float(np.isfinite(dsm.z)[area_mask].mean() * 100) if area_mask.any() else 0.0,
+                 dense_median_ncc=float(np.nanmedian(score)) if np.isfinite(score).any() else 0.0,
+                 area_ha=float(area_mask.sum() * cell * cell / 1e4),
                  compute=gpu.detect().summary(), crs=opts.crs, quality=opts.quality)
+    # quality report (PDF)
+    stage("Quality report", 0)
+    try:
+        from .quality_report import build_quality_report
+        from ..core.crs import describe
+        cc = np.array([rec.poses[i].center for i in reg])
+        fc = max(cell, max(nr, nc) * cell / 400)
+        cnr, cnc = int(np.ceil(nr * cell / fc)), int(np.ceil(nc * cell / fc))
+        f_o = max(1, int(np.ceil(max(rgba.shape[:2]) / 1200)))
+        f_d = max(1, int(np.ceil(max(dsm.z.shape) / 900)))
+        ext_w = (x0 + origin[0], x0 + origin[0] + nc * cell, y0 + origin[1] - nr * cell, y0 + origin[1])
+        stats["seconds"] = round(time.time() - t0, 1)
+        stage_times.append((cur["name"], time.time() - cur["t"]))
+        rdata = {"stats": stats, "cameras_initial": cameras_initial, "crs_name": describe(opts.crs)["name"],
+                 "native_size": f"{infos[reg[0]].width} x {infos[reg[0]].height} px", "rtk": bool(rtk.any()),
+                 "flight_height_m": float(np.median(cc[:, 2]) - np.median(sparse[:, 2])), "area_ha": stats["area_ha"],
+                 "coverage": _coverage(views, x0, y0, fc, cnr, cnc, float(np.nanmedian(zi))).astype(float),
+                 "coverage_extent": (ext_w[0], ext_w[0] + cnc * fc, ext_w[3] - cnr * fc, ext_w[3]),
+                 "camera_xy": cc[:, :2] + origin[:2], "ortho_preview": rgba[::f_o, ::f_o, :3] * (rgba[::f_o, ::f_o, 3:] > 0) +
+                 255 * (rgba[::f_o, ::f_o, 3:] == 0), "dsm_preview": dsm.z[::f_d, ::f_d] + origin[2],
+                 "preview_extent": ext_w, "stage_times": [t for t in stage_times if t[0]]}
+        build_quality_report(out / "quality_report.pdf", rdata)
+        products["quality_report"] = str(out / "quality_report.pdf")
+        log(f"Quality report: {out / 'quality_report.pdf'}")
+    except Exception as exc:  # the products are already written; a report problem must not fail the job
+        log(f"WARNING: quality report could not be written ({type(exc).__name__}: {exc})")
+    stats["seconds"] = round(time.time() - t0, 1)
     (out / "processing_report.json").write_text(json.dumps(stats, indent=2, default=float))
     products["report"] = str(out / "processing_report.json")
     products["stats"] = stats
@@ -278,6 +361,66 @@ def _run(images_dir, out, opts, gcps, log, progress):
 
 
 # ------------------------------------------------------------------------------ helpers
+def _along_track_offset(gps, centers, names, min_offset=0.15):
+    """Estimate a constant GNSS offset along the direction of flight.
+
+    gps: (n,3) GNSS positions (local), centers: {image: adjusted camera centre}, names: image file names
+    (capture order). Returns (offset_m, rms_before, rms_after, {image: unit direction}) or None."""
+    idx = sorted(centers, key=lambda i: names[i])
+    if len(idx) < 8:
+        return None
+    P = np.array([gps[i, :2] for i in idx])
+    dirs = {}
+    for k in range(1, len(idx) - 1):
+        a, b = P[k] - P[k - 1], P[k + 1] - P[k]
+        la, lb = np.linalg.norm(a), np.linalg.norm(b)
+        if la < 1e-3 or lb < 1e-3 or a @ b / (la * lb) < 0.95:      # skip line ends and turns
+            continue
+        d = (a / la + b / lb)
+        dirs[idx[k]] = d / np.linalg.norm(d)
+    if len(dirs) < 6:
+        return None
+    ids = list(dirs)
+    D = np.array([dirs[i] for i in ids])
+    R = np.array([centers[i][:2] - gps[i, :2] for i in ids])        # where the camera really was minus GNSS
+    # only meaningful when the block has flight lines in opposite directions
+    if np.abs(np.mean(D, 0)).max() > 0.8:
+        return None
+    a = float(np.sum(R * D) / len(ids))
+    before = float(np.sqrt(np.mean(np.sum(R ** 2, 1))))
+    after = float(np.sqrt(np.mean(np.sum((R - a * D) ** 2, 1))))
+    if abs(a) < min_offset or after > 0.8 * before:
+        return None
+    return a, before, after, dirs
+
+
+class _JpegImages:
+    """Colour images kept JPEG-compressed in memory (about 1/15 of the raw size); decoded on use
+    with a small cache, so very large blocks do not exhaust the RAM."""
+
+    def __init__(self, data, cache=12):
+        from collections import OrderedDict
+        import threading
+        self.data, self.cache, self.n = data, OrderedDict(), cache
+        self.lock = threading.Lock()
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, i):
+        import cv2
+        with self.lock:
+            if i in self.cache:
+                self.cache.move_to_end(i)
+                return self.cache[i]
+        img = cv2.cvtColor(cv2.imdecode(np.frombuffer(self.data[i], np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+        with self.lock:
+            self.cache[i] = img
+            while len(self.cache) > self.n:
+                self.cache.popitem(last=False)
+        return img
+
+
 def _coverage(views, x0, y0, cell, nr, nc, zref, margin=0.03):
     """Number of photos whose footprint (at height zref, inset by margin) covers each DSM cell."""
     import cv2
@@ -370,32 +513,52 @@ def _apply_gcps(sfm, gcps, origin, paths, feats, opts, log):
     file_idx = {paths[i].name: i for i in reg}
     sig = float(np.nanmedian(sfm.gps_sigma)) if getattr(sfm, "gps_sigma", None) is not None else 3.0
     gray_cache = {}
-    obs = {}
-    for g in gcps.points:
-        lst = [(file_idx[img], np.array([px, py]) * feats[file_idx[img]].scale) for img, px, py in g.image_obs if img in file_idx]
-        if not lst:  # automatic: predict from the oriented block, then measure the target
-            Xw = np.array([g.easting, g.northing, g.elevation]) - origin
-            for i in reg:
-                cam = sfm.cams[sfm.cam_of[i]]
-                uv, z = project(cam, reg[i], Xw[None])
-                uv = uv[0]
-                if z[0] <= 0 or not (20 <= uv[0] < cam.width - 20 and 20 <= uv[1] < cam.height - 20):
-                    continue
-                gsd = z[0] / cam.f
-                if i not in gray_cache:
-                    img, _ = F.load_image(paths[i], max(cam.width, cam.height))
-                    gray_cache[i] = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-                hit = locate_target(gray_cache[i], uv, radius_px=max(3 * sig / gsd, 8), panel_px=opts.gcp_panel_m / gsd)
-                if hit is not None:
-                    lst.append((i, np.array(hit[:2])))
-            # reject inconsistent measurements: keep the largest set agreeing within a few pixels
-            if len(lst) >= 3:
-                X = triangulate_multi(sfm.cams, reg, sfm.cam_of, lst)
+
+    def measure(shift, radius_m):
+        """Predict every GCP in every photo (world position minus the current block shift), find the target
+        within radius_m, keep only measurements that agree with each other."""
+        obs = {}
+        for g in gcps.points:
+            lst = [(file_idx[img], np.array([px, py]) * feats[file_idx[img]].scale) for img, px, py in g.image_obs if img in file_idx]
+            if not lst:
+                Xw = np.array([g.easting, g.northing, g.elevation]) - origin - shift
+                for i in reg:
+                    cam = sfm.cams[sfm.cam_of[i]]
+                    uv, z = project(cam, reg[i], Xw[None])
+                    uv = uv[0]
+                    if z[0] <= 0 or not (20 <= uv[0] < cam.width - 20 and 20 <= uv[1] < cam.height - 20):
+                        continue
+                    gsd = z[0] / cam.f
+                    if i not in gray_cache:
+                        img, _ = F.load_image(paths[i], max(cam.width, cam.height))
+                        gray_cache[i] = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+                    hit = locate_target(gray_cache[i], uv, radius_px=max(radius_m / gsd, 8), panel_px=opts.gcp_panel_m / gsd)
+                    if hit is not None:
+                        lst.append((i, np.array(hit[:2])))
+                if len(lst) >= 3:
+                    X = triangulate_multi(sfm.cams, reg, sfm.cam_of, lst)
+                    if X is not None:
+                        e = np.array([np.linalg.norm(project(sfm.cams[sfm.cam_of[i]], reg[i], X[None])[0][0] - uv) for i, uv in lst])
+                        lst = [o for o, ee in zip(lst, e) if ee <= max(3.0, 3 * np.median(e))]
+            if len(lst) >= 2:
+                obs[g.name] = lst
+        return obs
+
+    # pass 1: search as wide as the drone GNSS error; pass 2: re-predict with the robust block shift
+    # found in pass 1 and search tightly (avoids picking a neighbouring target or a bright rock)
+    obs = measure(np.zeros(3), 3 * sig)
+    if sig > 0.3 and obs:
+        d = []
+        for g in gcps.points:
+            if g.name in obs:
+                X = triangulate_multi(sfm.cams, reg, sfm.cam_of, obs[g.name])
                 if X is not None:
-                    e = np.array([np.linalg.norm(project(sfm.cams[sfm.cam_of[i]], reg[i], X[None])[0][0] - uv) for i, uv in lst])
-                    lst = [o for o, ee in zip(lst, e) if ee <= max(3.0, 3 * np.median(e))]
-        if len(lst) >= 2:
-            obs[g.name] = lst
+                    d.append(np.array([g.easting, g.northing, g.elevation]) - origin - X)
+        if len(d) >= 2:
+            shift = np.median(np.array(d), 0)
+            spread = float(np.median(np.linalg.norm(np.array(d) - shift, axis=1)))
+            log(f"GCP search: block offset from drone GNSS {np.round(shift, 2).tolist()} m; refining")
+            obs = measure(shift, max(0.6, 3 * spread))
     found = [g for g in gcps.points if g.name in obs]
     log(f"GCPs measured in images: {len(found)}/{len(gcps.points)}")
     if not found:

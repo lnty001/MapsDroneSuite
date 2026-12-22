@@ -18,7 +18,7 @@ from ..core import gpu
 from ..core.project import Project
 from .icons import PALETTE as C
 from .theme import THEMES, stylesheet
-from .widgets import MapCanvas, ParamDialog, Ribbon, Worker
+from .widgets import MapCanvas, ParamDialog, Ribbon, RibbonGroup, Worker
 
 POINT_FILTER = "Point data (*.las *.laz *.ply *.e57 *.xyz *.txt *.csv *.pts);;All files (*)"
 RASTER_FILTER = "GeoTIFF (*.tif *.tiff);;All files (*)"
@@ -99,8 +99,13 @@ class MainWindow(QMainWindow):
         self.views.setObjectName("Views")
         self.views.addTab(self.map, "2D Map")
         self.views.addTab(self.view3d, "3D View")
+        from .panels import PhotoGallery, ProgressPanel
+        self.gallery = PhotoGallery()
+        self.views.addTab(self.gallery, "Photos")
         self.views.currentChanged.connect(lambda i: self.refresh_3d() if i == 1 else None)
         v.addWidget(self.views, 1)
+        self.progress_card = ProgressPanel()
+        v.addWidget(self.progress_card)
         self.setCentralWidget(central)
 
         # docks
@@ -119,9 +124,9 @@ class MainWindow(QMainWindow):
         self.table = QTableWidget()
         self.table.setAlternatingRowColors(True)
         self._dock("Results", self.table, Qt.BottomDockWidgetArea)
-        self.console = QPlainTextEdit()
-        self.console.setReadOnly(True)
-        self._dock("Log", self.console, Qt.BottomDockWidgetArea)
+        from .panels import ActivityLog
+        self.console = ActivityLog(THEMES[self.theme_name])
+        self._dock("Activity", self.console, Qt.BottomDockWidgetArea)
 
         sb = self.statusBar()
         self.coord_lbl = QLabel("E —  N —  Z —")
@@ -409,6 +414,34 @@ class MainWindow(QMainWindow):
         g.add("Light", "◑", C["view"], lambda: self.apply_theme("Daylight Survey"), "High contrast light theme")
         g = R.group(p, "Help")
         g.add("About", "?", C["view"], self.about)
+        g = R.group(p, "Photos")
+        g.add("Photo\ngallery", "▤", C["view"], lambda: self.views.setCurrentWidget(self.gallery), "Thumbnails of the imported drone photos")
+        # every ribbon tab ends with a Close / Exit group on its right-hand side
+        for i in range(R.count()):
+            g = RibbonGroup("Close")
+            g.add("Close\nproject", "⊠", "#C0504D", self.close_project, "Close the current project (asks to save changes)")
+            g.add("Exit", "✕", "#C0504D", self.close, "Exit MapsDrone Suite (Ctrl+Q)")
+            R.widget(i).layout().addWidget(g)
+        corner = QWidget()
+        ch = QHBoxLayout(corner)
+        ch.setContentsMargins(0, 0, 6, 0)
+        ch.setSpacing(2)
+        for txt, tip, fn in (("▴", "Collapse or expand the ribbon", self._toggle_ribbon),
+                             ("✕", "Exit MapsDrone Suite", self.close)):
+            b = QToolButton()
+            b.setText(txt)
+            b.setToolTip(tip)
+            b.setObjectName("RibbonCorner")
+            b.clicked.connect(fn)
+            ch.addWidget(b)
+        self._collapse_btn = ch.itemAt(0).widget()
+        R.setCornerWidget(corner, Qt.TopRightCorner)
+
+    def _toggle_ribbon(self):
+        R = self.ribbon
+        collapsed = R.maximumHeight() < 100
+        R.setFixedHeight(150 if collapsed else R.tabBar().sizeHint().height() + 4)
+        self._collapse_btn.setText("▴" if collapsed else "▾")
 
     # ================================================================ helpers
     def apply_theme(self, name):
@@ -417,6 +450,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "map"):
             self.map.apply_theme(THEMES[name])
             self.redraw()
+        if hasattr(self, "console"):
+            self.console.set_theme(THEMES[name])
         if hasattr(self, "view3d"):
             self.view3d.set_background(tuple(int(THEMES[name]["canvas"][i:i + 2], 16) for i in (1, 3, 5)))
 
@@ -441,11 +476,12 @@ class MainWindow(QMainWindow):
                  f"ellipsoid {CRSmod.describe(code)['ellipsoid']})")
 
     def log(self, msg):
-        self.console.appendPlainText(str(msg))
+        self.console.add(str(msg))
 
     def error(self, msg):
         self.log("ERROR: " + msg.split("\n\n")[0])
-        self.log(msg)
+        if "\n\n" in msg:
+            self.console.lines.append(msg)
         QMessageBox.critical(self, APP_NAME, msg.split("\n\n")[0])
         self.progress.setRange(0, 1)
 
@@ -585,6 +621,9 @@ class MainWindow(QMainWindow):
                 if getattr(d, "classification", None) is not None and (d.classification == 2).any():
                     cls = d.classification[::step]
                     ax.scatter(s[:, 0], s[:, 1], c=np.where(cls == 2, 0.2, np.where(cls == 7, 1.0, 0.6)), cmap="viridis", s=0.3, zorder=0.5, linewidths=0)
+                elif l.kind == "points" and len(s) <= 5000:
+                    # camera stations and other small point sets: big bright markers with a white rim
+                    ax.scatter(s[:, 0], s[:, 1], s=26, c=t["accent"], edgecolors="white", linewidths=0.8, zorder=6)
                 else:
                     ax.scatter(s[:, 0], s[:, 1], c=s[:, 2], cmap="terrain", s=0.3, zorder=0.5, linewidths=0)
             elif l.kind == "contours":
@@ -845,7 +884,27 @@ class MainWindow(QMainWindow):
                 e, n = transform(*zip(*pos), src="EPSG:4326", dst=self.crs)
                 self.add_layer("Camera positions", "points", np.column_stack([e, n, np.zeros(len(e))]), d)
                 self.redraw_full()
+            g = [P.gsd_cm(i) for i in ims if P.gsd_cm(i)]
+            cams_ = sorted({str(i.model) for i in ims})
+            self.gallery.set_images(ims, f"{len(ims)} photos  ·  {', '.join(cams_)}  ·  GSD about {np.median(g):.2f} cm  ·  "
+                                         f"{sum(1 for i in ims if i.lat is not None)} geotagged  ·  "
+                                         f"{sum(1 for i in ims if i.rtk == 'RTK fixed')} RTK fixed" if g else f"{len(ims)} photos")
+            self.views.setCurrentWidget(self.gallery)
+            self._load_thumbnails([i.path for i in ims])
         self.run("Scanning images", work, done, d)
+
+    def _load_thumbnails(self, paths):
+        from .panels import make_thumbnail
+        def work(paths, emit):
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(6) as ex:
+                for p, data in zip(paths, ex.map(make_thumbnail, paths)):
+                    emit((p, data))
+            return len(paths)
+        w = Worker(work, paths)
+        w.kw["emit"] = w.signals.item.emit
+        w.signals.item.connect(lambda pd: self.gallery.set_thumbnail(*pd))
+        self.pool.start(w)
 
     def autotag_gcps(self):
         if not getattr(self, "_images", None) or not self.project.gcps:
@@ -882,18 +941,50 @@ class MainWindow(QMainWindow):
             gcp_panel_m=v["panel"], dtm=v["dtm"], dtm_slope=v["slope"], dtm_window=v["window"])
         gcps = self.project.gcps if v["use_gcp"] and self.project.gcps and len(self.project.gcps.points) else None
         self.log(f"▶ Processing {d} -> {v['out']}")
+        from ..sfm.dense import Cancelled
+        cancel = {"flag": False}
         w = Worker(run_pipeline, d, v["out"], opts, gcps)
-        w.kw.update(log=w.signals.log.emit, progress=w.signals.progress.emit)
+
+        def prog(name, f, emit=w.signals.progress.emit):
+            if cancel["flag"]:
+                raise Cancelled("Processing cancelled by the user")
+            emit(name, float(f))
+
+        w.kw.update(log=w.signals.log.emit, progress=prog)
         w.signals.log.connect(self.log)
+        n_img = len(getattr(self, "_images", []) or []) or "drone"
+        self.progress_card.start(f"Processing {n_img} images  ·  {Path(d).name}  →  {Path(v['out']).name}")
+        try:
+            self.progress_card.cancel_requested.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        self.progress_card.cancel_requested.connect(lambda: (cancel.update(flag=True), self.log("WARNING: cancelling after the current step…")))
         self.progress.setRange(0, 1000)
-        w.signals.progress.connect(lambda name, f: (self.progress.setValue(int(f * 1000)), self.progress.setFormat(f"{name} %p%")))
+        w.signals.progress.connect(lambda name, f: (self.progress.setValue(int(f * 1000)), self.progress.setFormat(f"{name} %p%"),
+                                                    self.progress_card.update_stage(name, f)))
+
         def done(res):
             self.progress.setValue(1000)
             self.progress.setFormat("%p%")
             self._photo_stats = res
-            self._load_products({k: p for k, p in res.items() if k != "stats"})
+            st = res.get("stats", {})
+            self.progress_card.finish(True, f"Finished: {st.get('dense_points', 0):,} points, DSM, orthophoto"
+                                            f"{', DTM' if 'dtm' in res else ''} and quality report in {v['out']}")
+            self._load_products({k: p for k, p in res.items() if k not in ("stats",)})
+            if "quality_report" in res:
+                self.log(f"✓ Quality report: {res['quality_report']}")
+
+        def failed(msg):
+            if "cancelled by the user" in msg:
+                self.progress_card.finish(False, "Cancelled. Products of finished steps stay in the output folder.")
+                self.log("WARNING: processing cancelled")
+                self.progress.setRange(0, 1)
+                return
+            self.progress_card.finish(False, "Stopped with an error: " + msg.split("\n")[0][:160]
+                                      + f"  (details in {Path(v['out']) / 'processing_log.txt'})")
+            self.error(msg)
         w.signals.done.connect(done)
-        w.signals.failed.connect(self.error)
+        w.signals.failed.connect(failed)
         self.pool.start(w)
 
     def load_results(self):

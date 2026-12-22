@@ -19,13 +19,14 @@ def exposure_gains(images):
     return [float(np.clip(ref / max(l, 1), 0.7, 1.4)) for l in lum]
 
 
-def true_ortho(color_images, views: list[DenseView], dsm, x0, y0, dsm_cell, ortho_cell, tile=1024, log=print, progress=None):
+def true_ortho(color_images, views: list[DenseView], dsm, x0, y0, dsm_cell, ortho_cell, tile=1024, log=print, progress=None,
+               gains=None):
     """color_images: RGB uint8 at the same resolution as views[i].gray.
     Returns (rgba uint8 array, (x0, y0, ortho_cell))."""
     nr = int(round(dsm.shape[0] * dsm_cell / ortho_cell))
     nc = int(round(dsm.shape[1] * dsm_cell / ortho_cell))
     out = np.zeros((nr, nc, 4), np.uint8)
-    gains = exposure_gains(color_images)
+    gains = gains if gains is not None else exposure_gains([color_images[i] for i in range(len(color_images))])
     # z-buffers from the DSM at its own resolution
     Xd, Yd = np.meshgrid(x0 + (np.arange(dsm.shape[1]) + 0.5) * dsm_cell, y0 - (np.arange(dsm.shape[0]) + 0.5) * dsm_cell)
     zbufs = [render_depth(v, Xd, Yd, dsm) for v in views]

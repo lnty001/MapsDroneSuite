@@ -49,12 +49,14 @@ same way any engineering program uses maths libraries.
 | Bundle adjustment | MapsDrone's own Levenberg-Marquardt adjuster with analytic Jacobians, Schur complement, Huber robust weights, GNSS/RTK camera priors and GCP constraints |
 | Lens calibration | Self-calibration of focal length, principal point, radial k1 k2 (k3) and tangential p1 p2, staged to avoid drift |
 | GCPs | GCP targets located automatically in every image; control points constrain the adjustment, check points are withheld and reported to ASPRS 2023 |
-| Dense matching | Multi-view plane-sweep NCC, coarse-to-fine, sub-pixel refinement, GPU when present |
+| GNSS timing lag | Non-RTK drones record the position slightly late, which shifts photos along the flight line (E-W lines show a large E error). MapsDrone measures the lag from the block and corrects it automatically |
+| Dense matching | Multi-view plane-sweep NCC, coarse-to-fine, sub-pixel refinement. Times one tile on the GPU (OpenCL) and on the CPU and uses the faster one; only the area covered by photos is matched; progress, time left and Cancel |
+| Quality report | `quality_report.pdf` at the end of every job: PASS/CHECK/FAIL checks, overlap map, calibration, GNSS and GCP residuals, previews, stage timing |
 | Products | Coloured, classified LAZ point cloud; DSM GeoTIFF; DTM (SMRF ground filter + TIN); **true orthophoto** with z-buffer visibility, exposure balancing and seam feathering (RGBA GeoTIFF); sparse cloud; camera report; processing report (JSON) |
 
 Quality presets: *ultra* (full resolution), *high* (half), *medium* (quarter), *low* (eighth) image scale for dense matching.
 
-**Speed:** a 105-image RTK flight (simulated) processes end to end in 6.5 minutes on a 4-core CPU without a GPU; on a workstation with a graphics card, matching and dense matching run on the GPU. Every run writes `processing_log.txt` next to the products.
+**Speed:** a 105-image RTK flight (simulated) processes end to end in about 6.5 minutes on a 4-core CPU without a GPU; dense matching of a 55-million-cell DSM (1.5 cm cells) takes under 4 minutes on that CPU; on a workstation with a graphics card, matching and dense matching run on the GPU. Every run writes `processing_log.txt` next to the products.
 
 **Tested on a simulated RTK survey** (`mapsdrone simulate`, 18 images, known terrain, lens distortion k1 = -0.06):
 all images registered, reprojection 0.33 px, self-calibrated k1 = -0.060, GNSS camera residuals 2.6 / 2.7 / 5.3 cm (E/N/Z),
@@ -66,6 +68,13 @@ independent check points **RMSE_H 1.2 cm, RMSE_V 0.6 cm**, DSM median bias 3.5 c
 A synthetic cone (r = 20 m, h = 10 m, true volume 4,188.8 m³) is measured within **0.02 %** by all three methods
 (`tests/test_core.py::test_cone_volume_all_methods`). A tilted plane cut by a level base gives cut and fill exact to
 machine precision (`test_cut_fill_split_exact`).
+
+## Interface (v1.3)
+
+* **Progress card:** one bar from 0 % to 100 % covering the whole job, from reading the photos to the quality report, with stage chips, the current stage's own bar, elapsed time, time left and a Cancel button.
+* **Activity log:** time-stamped and colour-coded (info, warnings, errors, finished steps), with Save and Clear.
+* **Photos tab:** thumbnails of the imported photos with camera, position, altitude and RTK status; double-click to enlarge.
+* **Close / Exit on every ribbon tab**, plus collapse-ribbon and exit buttons in the ribbon's top-right corner.
 
 ## Download (Windows)
 

@@ -75,5 +75,30 @@ def stylesheet(name="Midnight Mine") -> str:
         border-bottom: none; border-top-left-radius: 5px; border-top-right-radius: 5px; margin-right: 2px; }}
     QTabWidget#Views > QTabBar::tab:selected {{ background: {t['bg']}; color: {t['accent']}; font-weight: 700; border-top: 3px solid {t['accent']}; }}
     #View3DBar {{ background: {t['panel']}; border-bottom: 1px solid {t['border']}; }}
+    #ProgressCard {{ background: {t['panel']}; border: 1px solid {t['border']}; border-radius: 10px; }}
+    #ProgressCard QLabel {{ background: transparent; }}
+    #CardTitle {{ font-size: 11.5pt; font-weight: 700; color: {t['text']}; }}
+    #CardStage {{ color: {t['accent2']}; font-weight: 600; }}
+    #CardMuted {{ color: {t['muted']}; font-size: 9pt; background: transparent; }}
+    QProgressBar#BigProgress {{ min-height: 24px; border: none; border-radius: 12px; background: {t['bg']};
+        text-align: center; color: {t['text']}; font-weight: 700; font-size: 10.5pt; }}
+    QProgressBar#BigProgress::chunk {{ border-radius: 12px;
+        background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {t['accent2']}, stop:1 {t['accent']}); }}
+    QProgressBar#SmallProgress {{ max-height: 6px; border: none; border-radius: 3px; background: {t['bg']}; }}
+    QProgressBar#SmallProgress::chunk {{ border-radius: 3px; background: {t['accent2']}; }}
+    QLabel#ChipWait, QLabel#ChipRun, QLabel#ChipDone {{ border-radius: 9px; padding: 2px 9px; font-size: 8.5pt; }}
+    QLabel#ChipWait {{ background: {t['bg']}; color: {t['muted']}; border: 1px solid {t['border']}; }}
+    QLabel#ChipRun {{ background: {t['accent']}; color: {t['select_text'] if not light else '#FFFFFF'}; font-weight: 700; }}
+    QLabel#ChipDone {{ background: {t['accent2']}; color: {'#0B1626' if not light else '#FFFFFF'}; }}
+    QPushButton#Danger {{ background: {t['danger']}; color: #FFFFFF; border: none; border-radius: 6px; padding: 4px 14px; font-weight: 600; }}
+    QPushButton#Danger:disabled {{ background: {t['border']}; color: {t['muted']}; }}
+    QTextBrowser#ActivityLog {{ background: {t['canvas']}; border: none; padding: 6px; }}
+    #GalleryHeader {{ background: {t['panel']}; color: {t['muted']}; padding: 8px 12px; border-bottom: 1px solid {t['border']}; }}
+    QListWidget#Gallery {{ background: {t['canvas']}; border: none; }}
+    QListWidget#Gallery::item {{ color: {t['text']}; border-radius: 8px; padding: 4px; }}
+    QListWidget#Gallery::item:hover {{ background: {t['button_hover']}; }}
+    QListWidget#Gallery::item:selected {{ background: {t['select']}; color: {t['select_text']}; }}
+    QToolButton#RibbonCorner {{ background: transparent; color: #FFFFFF; border: none; font-size: 12pt; padding: 2px 8px; }}
+    QToolButton#RibbonCorner:hover {{ background: {t['danger']}; border-radius: 4px; }}
     QMenu {{ background: {t['panel']}; border: 1px solid {t['border']}; }} QMenu::item:selected {{ background: {t['select']}; color: {t['select_text']}; }}
     """
