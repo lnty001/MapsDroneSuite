@@ -318,9 +318,13 @@ class MainWindow(QMainWindow):
         g.add("Scan\nimages", "#drone", C["photo"], self.scan_images, "Read EXIF/XMP: GNSS, RTK status, gimbal, GSD")
         g.add("Auto-tag\nGCPs", "#target", C["photo"], self.autotag_gcps, "Find GCP targets in photos automatically")
         g = R.group(p, "Process (MapsDrone engine)")
-        g.add("Process\nimages", "▶", C["photo"], self.process_images,
+        g.add("Process\nimages", "▶", C["photo"], lambda: self.process_images(),
               "Raw drone images to dense point cloud, DSM, DTM and true orthophoto. Built-in SfM, bundle adjustment, "
               "lens self-calibration and dense matching; uses the GPU when one is found")
+        g.add("Optimize\nwith GCPs", "#target", C["georef"], self.optimize_with_gcps,
+              "After importing GCPs: re-adjust the camera positions, orientations and lens calibration to the GCPs "
+              "(re-uses the saved alignment, no new matching), then rebuild the DSM, orthophoto and report. "
+              "Use this for drones without RTK.")
         g.add("Load\nresults", "↥", C["photo"], self.load_results, "Load a processed MapsDrone output folder")
         g = R.group(p, "Quick")
         g.add("Quick\nmosaic", "▦", C["photo"], self.quick_mosaic, "Fast field mosaic from EXIF (not survey grade)")
@@ -914,11 +918,26 @@ class MainWindow(QMainWindow):
         self.run("Auto-tagging GCPs", P.tag_gcps_in_images, lambda n: self.log(f"{n} GCP image observations found"),
                  self._images, self.project.gcps, self.crs)
 
-    def process_images(self):
+    def optimize_with_gcps(self):
+        """Add or change GCPs after processing: re-adjust the saved alignment against them (no new matching),
+        then rebuild the DSM, orthophoto, point cloud and report."""
+        if not self.project.gcps or not len(self.project.gcps.points):
+            QMessageBox.information(self, APP_NAME, "Import the GCPs first (Home ▸ GCPs). Mark which are control and which are check points.")
+            return
+        self.process_images(optimize=True)
+
+    def process_images(self, optimize=False):
         d = getattr(self, "_images_dir", None) or QFileDialog.getExistingDirectory(self, "Raw drone images folder")
         if not d:
             return
-        v = ParamDialog.ask(self, "Process drone images", [
+        out0 = getattr(self, "_last_out", None) or str(Path(d).parent / (Path(d).name + "_mapsdrone"))
+        if optimize and not (Path(out0) / "alignment.pkl").exists():
+            o = QFileDialog.getExistingDirectory(self, "Output folder of the earlier processing (with alignment.pkl)", out0)
+            if not o:
+                return
+            out0 = o
+        title = "Optimize cameras with GCPs" if optimize else "Process drone images"
+        v = ParamDialog.ask(self, title, [
             ("quality", "Quality (image scale for dense matching)", "high", ["ultra", "high", "medium", "low"]),
             ("ortho", "Orthophoto cell (cm, 0 = GSD)", 0.0, "float"),
             ("dsm", "DSM cell (cm, 0 = auto)", 0.0, "float"),
@@ -929,7 +948,8 @@ class MainWindow(QMainWindow):
             ("dtm", "Produce DTM (bare earth)", True, "bool"),
             ("slope", "DTM slope tolerance (pit walls / dumps 0.4-0.8)", 0.6, "float"),
             ("window", "DTM largest object to remove (m)", 12.0, "float"),
-            ("out", "Output folder", str(Path(d).parent / (Path(d).name + "_mapsdrone")), "dir")],
+            ("reuse", "Re-use saved alignment (only re-adjust with GCPs)", bool(optimize), "bool"),
+            ("out", "Output folder", out0, "dir")],
             "MapsDrone's own photogrammetry engine: feature matching, global/incremental SfM, bundle adjustment with "
             "GNSS/RTK and GCPs, lens self-calibration, dense matching, true orthophoto. No external programs.")
         if not v:
@@ -938,7 +958,8 @@ class MainWindow(QMainWindow):
         opts = PhotogrammetryOptions(
             crs=self.crs, quality=v["quality"], ortho_cell=v["ortho"] / 100 or None, dsm_cell=v["dsm"] / 100 or None,
             gnss_sigma_h=v["gnss"] or None, gnss_sigma_v=(2 * v["gnss"]) or None, altitude_offset=v["altoff"],
-            gcp_panel_m=v["panel"], dtm=v["dtm"], dtm_slope=v["slope"], dtm_window=v["window"])
+            gcp_panel_m=v["panel"], dtm=v["dtm"], dtm_slope=v["slope"], dtm_window=v["window"], reuse_alignment=v["reuse"])
+        self._last_out = v["out"]
         gcps = self.project.gcps if v["use_gcp"] and self.project.gcps and len(self.project.gcps.points) else None
         self.log(f"▶ Processing {d} -> {v['out']}")
         from ..sfm.dense import Cancelled

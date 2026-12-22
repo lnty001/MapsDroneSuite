@@ -42,6 +42,7 @@ class PhotogrammetryOptions:
     zrange: float | None = None          # +/- metres around sparse surface for dense sweep
     min_score: float = 0.45
     images: list = field(default_factory=list)  # explicit list of image paths (else folder scan)
+    reuse_alignment: bool = False        # reuse alignment.pkl in the output folder (skip features, matching, SfM)
 
 
 def _log_default(msg):
@@ -137,53 +138,71 @@ def _run(images_dir, out, opts, gcps, log, progress):
     sig_v = np.where(rtk, 0.10, 5.0) if opts.gnss_sigma_v is None else np.full(len(infos), opts.gnss_sigma_v)
     log(f"Geotagged: {int(has.sum())}/{len(infos)} (RTK fixed: {int(rtk.sum())}); local origin {origin.tolist()}")
 
-    # 2. features & matching ---------------------------------------------------------
-    stage("Features", 0)
-    feats = F.extract_all(paths, feat_dim, opts.max_features, progress=lambda a, b: stage("Features", a / b))
-    log(f"Features: median {int(np.median([len(f.kp) for f in feats]))} per image")
-    pairs = F.select_pairs(gps_local[:, :2] if has.all() else None, len(infos), opts.match_neighbours)
-    stage("Matching", 0)
-    matches = F.match_all(feats, pairs, cams, cam_of, progress=lambda a, b: stage("Matching", a / b))
-    tracks = F.build_tracks(matches)
-    log(f"Matching: {len(matches)}/{len(pairs)} verified pairs, {len(tracks)} tracks")
+    ckpt = out / "alignment.pkl"
+    names = [str(p) for p in paths]
+    loaded = None
+    if opts.reuse_alignment and ckpt.exists():
+        try:
+            loaded = _load_alignment(ckpt, names, opts.quality)
+        except Exception as exc:
+            log(f"WARNING: saved alignment not usable ({exc}); aligning again")
+    if loaded is not None:
+        sfm, feats, cams, gps_local, stats, info = loaded
+        sfm.log = log
+        cam_of = sfm.cam_of
+        reg = sfm.rec.registered()
+        for nm in ("Features", "Matching", "Structure from motion"):
+            stage(nm, 1)
+        log(f"Re-using the saved alignment: {len(reg)} cameras, {len(sfm._pts)} tie points (no new feature matching)")
+    else:
+        # 2. features & matching ---------------------------------------------------------
+        stage("Features", 0)
+        feats = F.extract_all(paths, feat_dim, opts.max_features, progress=lambda a, b: stage("Features", a / b))
+        log(f"Features: median {int(np.median([len(f.kp) for f in feats]))} per image")
+        pairs = F.select_pairs(gps_local[:, :2] if has.all() else None, len(infos), opts.match_neighbours)
+        stage("Matching", 0)
+        matches = F.match_all(feats, pairs, cams, cam_of, progress=lambda a, b: stage("Matching", a / b))
+        tracks = F.build_tracks(matches)
+        log(f"Matching: {len(matches)}/{len(pairs)} verified pairs, {len(tracks)} tracks")
 
-    # 3. structure from motion --------------------------------------------------------
-    stage("Structure from motion", 0)
-    gsig_all = np.sqrt((np.column_stack([sig_h, sig_h, sig_v]) ** 2).mean(1))
-    Solver = GlobalSfM if has.mean() >= 0.8 and has.sum() >= 4 else IncrementalSfM
-    log(f"Structure from motion: {'global (rotation averaging + GNSS)' if Solver is GlobalSfM else 'incremental'}")
-    sfm = Solver(feats, cams, cam_of, matches, tracks, gps_local if has.sum() >= 3 else None, log=log, gps_sigma=gsig_all)
-    sfm.run(progress=lambda a, b: stage("Structure from motion", a / b))
-    reg = sfm.rec.registered()
-    log(f"Registered {len(reg)}/{len(infos)} images, {len(sfm._pts)} sparse points")
-    stats = {"images": len(infos), "registered": len(reg), "cameras": None}
-    if sfm.aligned:
-        for _ in range(2):
-            info = sfm.bundle("full", gps_sigma=gsig_all, max_nfev=50)
-            sfm.retriangulate()
-        use = [i for i in reg if np.isfinite(gps_local[i]).all()]
-        # systematic GNSS offset along the flight direction (camera trigger / GNSS timing lag) shows as
-        # alternating errors on back-and-forth flight lines: estimate it, correct the positions, re-adjust
-        lag = _along_track_offset(gps_local, {i: sfm.rec.poses[i].center for i in use}, [str(p) for p in paths])
-        if lag is not None:
-            a, before, after, dirs = lag
-            log(f"GNSS timing offset along the flight lines: {a:+.2f} m (position RMS {before:.2f} -> {after:.2f} m); corrected")
-            for i, d in dirs.items():
-                gps_local[i, :2] += a * d
-            stats["gnss_along_track_offset_m"] = round(float(a), 3)
+        # 3. structure from motion --------------------------------------------------------
+        stage("Structure from motion", 0)
+        gsig_all = np.sqrt((np.column_stack([sig_h, sig_h, sig_v]) ** 2).mean(1))
+        Solver = GlobalSfM if has.mean() >= 0.8 and has.sum() >= 4 else IncrementalSfM
+        log(f"Structure from motion: {'global (rotation averaging + GNSS)' if Solver is GlobalSfM else 'incremental'}")
+        sfm = Solver(feats, cams, cam_of, matches, tracks, gps_local if has.sum() >= 3 else None, log=log, gps_sigma=gsig_all)
+        sfm.run(progress=lambda a, b: stage("Structure from motion", a / b))
+        reg = sfm.rec.registered()
+        log(f"Registered {len(reg)}/{len(infos)} images, {len(sfm._pts)} sparse points")
+        stats = {"images": len(infos), "registered": len(reg), "cameras": None}
+        if sfm.aligned:
             for _ in range(2):
                 info = sfm.bundle("full", gps_sigma=gsig_all, max_nfev=50)
                 sfm.retriangulate()
-        res = np.array([sfm.rec.poses[i].center - gps_local[i] for i in use])
-        stats["gnss_residual_rms_m"] = np.sqrt(np.mean(res ** 2, 0)).round(4).tolist()
-        log(f"Georeferenced to GNSS ({opts.crs}); camera position RMS E/N/Z {stats['gnss_residual_rms_m']} m, "
-            f"reprojection {info['rms_px']:.3f} px")
-    else:
-        info = sfm.bundle("focal_k", max_nfev=50)
-        log("WARNING: not enough geotagged images to georeference; model is in a local frame (add GCPs)")
-    log(f"Self-calibration: " + "; ".join(f"f={c.f:.1f}px k1={c.k[0]:+.4f} k2={c.k[1]:+.4f}" for c in cams))
-    stats["cameras"] = [c.to_dict() for c in cams]
-    stats["reprojection_rms_px"] = info["rms_px"]
+            use = [i for i in reg if np.isfinite(gps_local[i]).all()]
+            # systematic GNSS offset along the flight direction (camera trigger / GNSS timing lag) shows as
+            # alternating errors on back-and-forth flight lines: estimate it, correct the positions, re-adjust
+            lag = _along_track_offset(gps_local, {i: sfm.rec.poses[i].center for i in use}, [str(p) for p in paths])
+            if lag is not None:
+                a, before, after, dirs = lag
+                log(f"GNSS timing offset along the flight lines: {a:+.2f} m (position RMS {before:.2f} -> {after:.2f} m); corrected")
+                for i, d in dirs.items():
+                    gps_local[i, :2] += a * d
+                stats["gnss_along_track_offset_m"] = round(float(a), 3)
+                for _ in range(2):
+                    info = sfm.bundle("full", gps_sigma=gsig_all, max_nfev=50)
+                    sfm.retriangulate()
+            res = np.array([sfm.rec.poses[i].center - gps_local[i] for i in use])
+            stats["gnss_residual_rms_m"] = np.sqrt(np.mean(res ** 2, 0)).round(4).tolist()
+            log(f"Georeferenced to GNSS ({opts.crs}); camera position RMS E/N/Z {stats['gnss_residual_rms_m']} m, "
+                f"reprojection {info['rms_px']:.3f} px")
+        else:
+            info = sfm.bundle("focal_k", max_nfev=50)
+            log("WARNING: not enough geotagged images to georeference; model is in a local frame (add GCPs)")
+        log(f"Self-calibration: " + "; ".join(f"f={c.f:.1f}px k1={c.k[0]:+.4f} k2={c.k[1]:+.4f}" for c in cams))
+        stats["cameras"] = [c.to_dict() for c in cams]
+        stats["reprojection_rms_px"] = info["rms_px"]
+        _save_alignment(ckpt, names, opts.quality, sfm, feats, cams, gps_local, stats, info)
 
     # 5. ground control ---------------------------------------------------------------
     if gcps is not None and len(gcps.points):
@@ -502,6 +521,33 @@ def _write_cameras(path, rec, cams, paths, origin, crs):
     Path(path).write_text(json.dumps(data, indent=1))
 
 
+def _save_alignment(path, names, quality, sfm, feats, cams, gps_local, stats, info):
+    """Keep the aligned block (cameras, calibration, tie points) so GCPs can be added later without
+    repeating feature extraction and matching. Descriptors are not stored (not needed after matching)."""
+    import pickle
+    log, sfm.log = sfm.log, None
+    full = sfm.f
+    sfm.f = [F.Features(f.kp, np.zeros((0, 128), np.float32), f.colors, f.scale) for f in full]
+    try:
+        with open(path, "wb") as fh:
+            pickle.dump({"version": 1, "names": names, "quality": quality, "sfm": sfm, "cams": cams,
+                         "gps_local": gps_local, "stats": stats, "info": info}, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        pass
+    finally:
+        sfm.f, sfm.log = full, log
+
+
+def _load_alignment(path, names, quality):
+    import pickle
+    with open(path, "rb") as fh:
+        d = pickle.load(fh)
+    if d.get("names") != names or d.get("quality") != quality:
+        raise ValueError("different photos or quality setting")
+    sfm = d["sfm"]
+    return sfm, sfm.f, d["cams"], d["gps_local"], d["stats"], d["info"]
+
+
 def _apply_gcps(sfm, gcps, origin, paths, feats, opts, log):
     """Find GCPs in images (given observations or automatic target search), triangulate,
     correct the block with a 3D Helmert from control points, then constrain the bundle
@@ -513,6 +559,10 @@ def _apply_gcps(sfm, gcps, origin, paths, feats, opts, log):
     file_idx = {paths[i].name: i for i in reg}
     sig = float(np.nanmedian(sfm.gps_sigma)) if getattr(sfm, "gps_sigma", None) is not None else 3.0
     gray_cache = {}
+    # never search further than about half-way to the nearest other GCP: closely spaced targets look alike
+    gxy = np.array([[g.easting, g.northing] for g in gcps.points], float)
+    dd = np.linalg.norm(gxy[:, None] - gxy[None], axis=2) + np.eye(len(gxy)) * 1e9
+    nn = {g.name: float(dd[k].min()) if len(gxy) > 1 else 1e9 for k, g in enumerate(gcps.points)}
 
     def measure(shift, radius_m):
         """Predict every GCP in every photo (world position minus the current block shift), find the target
@@ -532,7 +582,8 @@ def _apply_gcps(sfm, gcps, origin, paths, feats, opts, log):
                     if i not in gray_cache:
                         img, _ = F.load_image(paths[i], max(cam.width, cam.height))
                         gray_cache[i] = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-                    hit = locate_target(gray_cache[i], uv, radius_px=max(radius_m / gsd, 8), panel_px=opts.gcp_panel_m / gsd)
+                    r_m = min(radius_m, max(0.45 * nn[g.name], 0.3))
+                    hit = locate_target(gray_cache[i], uv, radius_px=max(r_m / gsd, 8), panel_px=opts.gcp_panel_m / gsd)
                     if hit is not None:
                         lst.append((i, np.array(hit[:2])))
                 if len(lst) >= 3:
