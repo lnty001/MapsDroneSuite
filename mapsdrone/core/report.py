@@ -36,6 +36,8 @@ class ReportData:
     surfaces: list = field(default_factory=list)        # Grid objects
     contour_sets: list = field(default_factory=list)
     volumes: list = field(default_factory=list)         # VolumeResult
+    analyses: list = field(default_factory=list)        # {"title", "rows", "note"} tables
+    maps: list = field(default_factory=list)            # analysis Grids (slope, canopy height, indices...)
     lidar: list = field(default_factory=list)           # PointCloud stats dicts
     figures: list = field(default_factory=list)         # (caption, PNG bytes or path)
     gpu: str = ""
@@ -86,6 +88,42 @@ def surface_figure(grid, contours=None):
     ax.tick_params(labelsize=7)
     ax.set_aspect("equal")
     return fig
+
+
+def analysis_figure(grid):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    m = grid.meta
+    fig, ax = plt.subplots(figsize=(7, 5))
+    step = max(1, max(grid.shape) // 1500)
+    im = ax.imshow(grid.z[::step, ::step], extent=grid.extent, cmap=m.get("cmap"), vmin=m.get("vmin"), vmax=m.get("vmax"))
+    fig.colorbar(im, ax=ax, label=m.get("unit", ""), shrink=0.8)
+    ax.set_title(m.get("analysis", grid.name), fontsize=10)
+    ax.ticklabel_format(useOffset=False, style="plain")
+    ax.tick_params(labelsize=6)
+    ax.set_aspect("equal")
+    return fig
+
+
+def _analysis_table(a, head, small, limit=30):
+    """One results table; long lists (trees, ponds) are cut and say so."""
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph
+    rows = a["rows"]
+    if not rows:
+        return []
+    cell = ParagraphStyle("cell", parent=small, fontSize=7, leading=8.5, textColor="#111111")
+    hdr = ParagraphStyle("hdr", parent=cell, textColor="#FFFFFF", fontName="Helvetica-Bold")
+    esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace("≥", "&gt;=")
+    txt = lambda v: "-" if v is None else f"{v:,.2f}" if isinstance(v, float) else esc(v)
+    cols = list(rows[0])
+    data = [[Paragraph(esc(c), hdr) for c in cols]] + [[Paragraph(txt(r.get(c)), cell) for c in cols] for r in rows[:limit]]
+    width = 17.5 if len(cols) > 2 else 13
+    out = [Paragraph(esc(a["title"]), head), _table(data, [width / len(cols) * cm] * len(cols))]
+    notes = ([a["note"]] if a.get("note") else []) + ([f"First {limit} of {len(rows)} rows; export the results table for all of them."] if len(rows) > limit else [])
+    return out + [Paragraph(esc(n), small) for n in notes]
 
 
 def residual_figure(adj):
@@ -260,8 +298,18 @@ def build_pdf(path, rd: ReportData):
                                "between methods indicates a well-sampled surface. Uncertainty is the systematic bound "
                                "(2D area × RMSE_V). Tonnage = volume × in-situ density ÷ swell factor.", small))
 
-    # 7 QA / standards
-    story += [Paragraph("7. Quality assurance and standards", H1)]
+    # 7 Analyses
+    if rd.analyses or rd.maps:
+        story += [PageBreak(), Paragraph("7. Surface analysis, canopy and mine indices", H1)]
+        for a in rd.analyses:
+            story += _analysis_table(a, H2, small)
+        for g in rd.maps[:8]:
+            story += [Spacer(1, 0.2 * cm), _fig_to_image(analysis_figure(g), 13)]
+        story.append(Paragraph("Slope and bench angles are measured geometry, not a stability assessment. Image indices are relative "
+                               "values from uncalibrated imagery; mineral indices guide sampling and are not assay results.", small))
+
+    # 8 QA / standards
+    story += [Paragraph("8. Quality assurance and standards", H1)]
     stds = ["ASPRS Positional Accuracy Standards for Digital Geospatial Data, Edition 2 (2023)",
             "FGDC-STD-007.3-1998 Geospatial Positioning Accuracy Standards, Part 3: NSSDA",
             "ISO 19157-1:2023 Geographic information - Data quality",

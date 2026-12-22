@@ -28,7 +28,7 @@ def stylesheet(name="Midnight Mine") -> str:
     #AppSubtitle {{ color: {ribbon_text}; background: transparent; font-size: 9pt; }}
     QTabWidget#Ribbon::pane {{ border: none; background: {t['ribbon_tab']}; }}
     QTabWidget#Ribbon > QTabBar {{ background: {t['ribbon']}; }}
-    QTabWidget#Ribbon > QTabBar::tab {{ background: {t['ribbon']}; color: {ribbon_text}; padding: 7px 16px; border: none;
+    QTabWidget#Ribbon > QTabBar::tab {{ background: {t['ribbon']}; color: {ribbon_text}; padding: 7px 7px; border: none;
         font-weight: 600; margin-right: 2px; border-top-left-radius: 6px; border-top-right-radius: 6px; }}
     QTabWidget#Ribbon > QTabBar::tab:selected {{ background: {t['ribbon_tab']}; color: {t['accent'] if not light else '#FFD7B0'};
         border-bottom: 3px solid {t['accent'] if not light else '#FFD7B0'}; }}

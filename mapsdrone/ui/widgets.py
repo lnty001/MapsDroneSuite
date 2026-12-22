@@ -31,7 +31,7 @@ class RibbonGroup(QFrame):
     def add(self, text, glyph, color, slot, tip=""):
         b = QToolButton()
         b.setObjectName("RibbonButton")
-        b.setText(text)
+        b.setText(text.replace("&", "&&"))        # a single & would be read as a shortcut mark
         b.setIcon(make_icon(glyph, color))
         b.setIconSize(QSize(30, 30))
         b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
@@ -193,7 +193,7 @@ class MapCanvas(QWidget):
         super().__init__()
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
         from matplotlib.figure import Figure
-        self.fig = Figure(facecolor=theme["canvas"])
+        self.fig = Figure(facecolor=theme["canvas"], dpi=100)
         self.ax = self.fig.add_axes([0.09, 0.07, 0.89, 0.91])
         self.canvas = FigureCanvasQTAgg(self.fig)
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
@@ -203,6 +203,11 @@ class MapCanvas(QWidget):
         v.addWidget(self.canvas, 1)
         self.apply_theme(theme)
         self.canvas.mpl_connect("motion_notify_event", self._move)
+        self.canvas.mpl_connect("button_press_event", self._press)
+        self.canvas.mpl_connect("key_press_event", self._key)
+        self.canvas.setFocusPolicy(Qt.StrongFocus)
+        self._dig = None            # active drawing: {"mode", "done", "pts"}
+        self._dig_art = []
 
     def apply_theme(self, t):
         self.theme = t
@@ -217,6 +222,79 @@ class MapCanvas(QWidget):
         if ev.inaxes and ev.xdata is not None:
             self.cursor_moved.emit(ev.xdata, ev.ydata)
 
+    # ---- drawing points, lines and areas on the map
+    HINTS = {"point": "Click a point on the map.  Esc cancels.",
+             "line": "Click along the line.  Double-click, right-click or Enter finishes, Backspace undoes, Esc cancels.",
+             "polygon": "Click round the area.  Double-click, right-click or Enter finishes, Backspace undoes, Esc cancels."}
+
+    def digitise(self, mode, done):
+        """Let the user click a point, line or polygon; ``done`` receives an Nx2 array (polygons are closed)."""
+        if self.toolbar.mode == "pan/zoom":
+            self.toolbar.pan()
+        elif self.toolbar.mode == "zoom rect":
+            self.toolbar.zoom()
+        self._dig = {"mode": mode, "done": done, "pts": []}
+        self.canvas.setCursor(Qt.CrossCursor)
+        self.canvas.setFocus()
+        self._draw_dig()
+
+    def _press(self, ev):
+        d = self._dig
+        if d is None or self.toolbar.mode or ev.xdata is None or ev.inaxes is None:
+            return
+        if ev.button == 3 or ev.dblclick:
+            self._finish_dig()
+            return
+        if ev.button != 1:
+            return
+        x, y = self.ax.transData.inverted().transform((ev.x, ev.y))      # also right over the colour bar
+        d["pts"].append((float(x), float(y)))
+        self._finish_dig() if d["mode"] == "point" else self._draw_dig()
+
+    def _key(self, ev):
+        if self._dig is None:
+            return
+        if ev.key == "escape":
+            self._end_dig()
+        elif ev.key in ("enter", "return"):
+            self._finish_dig()
+        elif ev.key == "backspace" and self._dig["pts"]:
+            self._dig["pts"].pop()
+            self._draw_dig()
+
+    def _finish_dig(self):
+        d = self._dig
+        if len(d["pts"]) < {"point": 1, "line": 2, "polygon": 3}[d["mode"]]:
+            return
+        pts = np.array(d["pts"] + (d["pts"][:1] if d["mode"] == "polygon" else []))
+        self._end_dig()
+        d["done"](pts)
+
+    def _end_dig(self):
+        self._dig = None
+        self.canvas.unsetCursor()
+        self._draw_dig()
+
+    def _draw_dig(self):
+        for a in self._dig_art:
+            try:
+                a.remove()
+            except (ValueError, NotImplementedError):
+                pass                # already gone with a cleared map
+        self._dig_art = []
+        if self._dig is not None:
+            view = self.ax.get_xlim(), self.ax.get_ylim()
+            p = self._dig["pts"]
+            ring = p + p[:1] if self._dig["mode"] == "polygon" and len(p) > 2 else p
+            if p:
+                self._dig_art += self.ax.plot(*zip(*ring), "-o", color="#FF6BD6", mec="white", lw=2, ms=6, zorder=30)
+            self._dig_art.append(self.ax.text(0.5, 0.98, self.HINTS[self._dig["mode"]], transform=self.ax.transAxes, ha="center", va="top", fontsize=10,
+                                              color=self.theme["text"], zorder=31,
+                                              bbox=dict(facecolor=self.theme["canvas"], edgecolor="#FF6BD6", boxstyle="round,pad=0.5")))
+            self.ax.set_xlim(view[0])
+            self.ax.set_ylim(view[1])
+        self.canvas.draw_idle()
+
     def clear(self):
         self.ax.clear()
         self.apply_theme(self.theme)
@@ -225,4 +303,5 @@ class MapCanvas(QWidget):
         self.ax.set_aspect("equal", adjustable="datalim")
         self.ax.ticklabel_format(useOffset=False, style="plain")
         self.ax.grid(True, color=self.theme["border"], lw=0.4, ls=":")
+        self._draw_dig()
         self.canvas.draw_idle()

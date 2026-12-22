@@ -13,6 +13,10 @@ open pits, mine infrastructure, buildings, underground tunnels and geological ex
 
 ![3D view](docs/images/main_window_3d.png)
 
+![Bench section with measured face and overall angles](docs/images/bench_section.png)
+
+![Canopy height and tree crowns](docs/images/canopy.png)
+
 ---
 
 ## Features
@@ -26,13 +30,17 @@ open pits, mine infrastructure, buildings, underground tunnels and geological ex
 | **LiDAR & scanners** | LAS/LAZ 1.0-1.4, PLY, E57, XYZ. Statistical noise removal, voxel thinning, **SMRF ground classification** (ASPRS class 2), DSM / DTM, **ICP scan registration**, cloud-to-cloud change, **tunnel profiles with overbreak / underbreak**. |
 | **Surfaces** | **TIN** (linear and Clough-Tocher cubic), **IDW**, **ordinary kriging** with automatic variogram fitting (spherical / exponential / gaussian / linear). **Breaklines** honoured by every method. Despike, NaN-aware smoothing, gap filling, slope, hillshade. GeoTIFF (COG-ready) and ESRI ASCII export. |
 | **Contours** | From any surface (TIN, IDW, kriging, breaklines). Index / intermediate contours. **Cleaning and smoothing:** spike and pit removal, fragment and tiny-ring removal, spike-vertex removal, Douglas-Peucker, Chaikin or Gaussian smoothing. **Guaranteed no crossing contours**: smoothing is backed off automatically wherever it would make two lines cross, and every set is QC-checked (crossings = 0). DXF (with labels and layers) and GeoJSON export. |
+| **Surface analysis** | Slope (degrees / percent, area by class), aspect, profile and plan curvature, position index (TPI), ruggedness (TRI, VRM); **drainage** channels, catchment areas, wetness, **ponding** (depth, volume, spill level), catchment of any point, **flood level**; sections through several surfaces; viewshed. Lines, areas and points are drawn straight on the map. |
+| **Canopy** | **Canopy height model** (DSM - DTM), tree count with height, crown diameter and position of every tree, canopy cover and volume, trees per hectare, height classes, clearing / regrowth between surveys, ASPRS vegetation classes 3-4-5 for point clouds. Buildings and plant can be masked out with the orthophoto. |
+| **Mine indices** | **Bench face, inter-ramp and overall slope angles**, bench heights and berm widths on any section or all round the pit, checked against design limits; design conformance (under- and over-digging); **stripping ratio** from ground, pit, ore roof and ore floor surfaces; break-even ratio, powder factor, truck loads; **haul road grade**; dam **freeboard**. |
+| **Image indices** | RGB: ExG, GLI, VARI, NGRDI, iron oxide ratio, redness, brightness. With near-infrared, red-edge or SWIR bands: NDVI, GNDVI, NDRE, SAVI, NDWI, ferrous iron, clay. Automatic threshold and area. Values are relative inside one survey and are not assays. |
 | **Volumes** | **Exact TIN prism** method (triangles split along the base so cut and fill are exact), **grid Simpson** and **grid average** methods computed side by side as a cross-check, **average end area** and **prismoidal** from cross sections. Bases: triangulated toe, best-fit plane, mean toe, lowest point, fixed level, or another surface. Cut/fill between two surveys, **auto-detection of stockpiles**, **elevation-area-capacity curves** for dams, TSFs and reservoirs, tonnage with density and swell factor. |
 | **Vectorisation & plans** | Crest and toe lines from slope breaks, stockpile footprints, spot heights, orthophoto classes (water, vegetation, roads). **Surface plan sheets** A4-A0 with coordinate grid, north arrow (top right), legend (bottom left), title block (bottom right), CRS panel and scale bar, following international drafting practice. All layers to **DXF** (AutoCAD / Surpac / Datamine / Vulcan import). |
 | **Report** | PDF report: CRS and geodetic parameters (ISO 19111), acquisition, GCP residuals and accuracy to **ASPRS Positional Accuracy Standards Ed. 2 (2023)** and **NSSDA 95%** (FGDC-STD-007.3-1998), surfaces and kriging variogram, contour QC, volumes with method comparison and uncertainty, standards list and sign-off. |
 | **GPU** | Detects the installed graphics card at start-up and uses it automatically: **any NVIDIA, AMD or Intel GPU through its normal driver (OpenCL)** for feature matching, dense matching and image work, also in the Windows .exe with nothing extra to install; CuPy / PyTorch (CUDA, ROCm, MPS) when running from source. Falls back to multi-threaded CPU. The status bar shows the active device; File ▸ Options can switch the GPU off. |
 | **3D view** | Orbit, pan and zoom dense point clouds (RGB, elevation or classification colours) and DSM/DTM models draped with the orthophoto; vertical exaggeration, top view, snapshots. |
 | **Projects** | **File** menu with New, Open, Open recent, Save, Save as, Close, Import, Export, report, project properties, options and Exit (standard shortcuts Ctrl+N/O/S/Shift+S/W/P/Q). A project is one `.mdsproj` file holding every layer, GCPs and volumes; double-click it to open. |
-| **Interface** | Office-style ribbon (Home, Photogrammetry, LiDAR & Scans, Surfaces, Contours, Volumes, Georeference, Vectorise & Plans, Reports, View), layer tree, properties, results table, log. Two high-contrast themes (**Midnight Mine** dark and **Daylight Survey** light), WCAG AA or better. All heavy jobs run in the background. |
+| **Interface** | Office-style ribbon (Home, Photogrammetry, LiDAR & Scans, Surfaces, Contours, Volumes, Analysis, Canopy, Mine Indices, Georeference, Vectorise & Plans, Reports, View), layer tree, properties, results table, log. Two high-contrast themes (**Midnight Mine** dark and **Daylight Survey** light), WCAG AA or better. All heavy jobs run in the background. |
 
 ## Photogrammetry engine
 
@@ -124,6 +132,10 @@ mapsdrone volume dsm.tif --toe toe.csv --base triangulated --density 1.8
 mapsdrone volume this_month.tif --base-dem last_month.tif
 mapsdrone lidar scan.laz --denoise --ground --slope 0.5 -o classified.laz
 mapsdrone process images/ out/ --quality high --gcp control.csv --crs EPSG:20935
+mapsdrone canopy dsm.tif dtm.tif -o chm.tif --trees trees.csv   # canopy height and tree list
+mapsdrone terrain dtm.tif slope -o slope.tif          # also aspect, curvature, tpi, tri, roughness, flow, wetness, ponding
+mapsdrone index ortho.tif IronOxide -o iron.tif       # or ExG, VARI, NDVI ...
+mapsdrone pit dtm.tif --sectors 12                    # bench and wall angles by azimuth
 mapsdrone simulate sim/ && mapsdrone process sim/images sim/out --gcp sim/gcps.csv   # self-test on synthetic survey
 ```
 
@@ -138,6 +150,13 @@ mapsdrone simulate sim/ && mapsdrone process sim/images sim/out --gcp sim/gcps.c
 
 **Pit / dump reconciliation (LiDAR)**
 Import both surveys ▸ LiDAR ▸ *Ground (SMRF)* (slope 0.4-0.7 for pit walls) ▸ *DTM* ▸ Volumes ▸ *Cut / fill 2 surveys*.
+
+**Vegetation clearing or rehabilitation**
+Load the DSM, DTM and orthophoto ▸ Canopy ▸ *Canopy model* ▸ *Trees & crowns* ▸ *Canopy statistics*; next survey, *Canopy change*.
+Photos do not see the ground under closed canopy; use LiDAR for the DTM there.
+
+**Pit wall check**
+Select the DTM ▸ Mine Indices ▸ *Pit sectors* with the design limits ▸ *Bench section* on any wall that is flagged. These are measured angles, not a stability assessment.
 
 **Underground development**
 Import scans ▸ *Register (ICP)* ▸ *Tunnel profile* at each station for overbreak / underbreak against the design profile.

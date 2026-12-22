@@ -28,6 +28,7 @@ class Project:
     surveyor: str = ""
     layers: list[Layer] = field(default_factory=list)
     volumes: list = field(default_factory=list)
+    analyses: list = field(default_factory=list)   # {"title", "rows", "note"} from the analysis tools
     gcps: object = None
     adjustment: object = None
     path: str = ""
@@ -87,7 +88,7 @@ class Project:
             except Exception as exc:  # keep saving the rest; report the layer
                 entry["error"] = f"{type(exc).__name__}: {exc}"
             meta["layers"].append(entry)
-        extras = {"gcps": self.gcps, "adjustment": self.adjustment, "volumes": self.volumes}
+        extras = {"gcps": self.gcps, "adjustment": self.adjustment, "volumes": self.volumes, "analyses": self.analyses}
         try:
             (work / "extras.pkl").write_bytes(pickle.dumps(extras, protocol=pickle.HIGHEST_PROTOCOL))
         except Exception as exc:
@@ -155,6 +156,7 @@ class Project:
             try:
                 extras = pickle.loads(ex.read_bytes())
                 p.gcps, p.adjustment, p.volumes = extras.get("gcps"), extras.get("adjustment"), extras.get("volumes") or []
+                p.analyses = extras.get("analyses") or []
             except Exception as exc:
                 p.load_errors.append(f"GCPs/volumes: {exc}")
         return p
