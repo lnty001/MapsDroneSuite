@@ -13,6 +13,10 @@ open pits, mine infrastructure, buildings, underground tunnels and geological ex
 
 ![3D view](docs/images/main_window_3d.png)
 
+![Bench section with measured face and overall angles](docs/images/bench_section.png)
+
+![Canopy height and tree crowns](docs/images/canopy.png)
+
 ---
 
 ## Features
@@ -78,6 +82,7 @@ machine precision (`test_cut_fill_split_exact`).
 * **Progress card:** one bar from 0 % to 100 % covering the whole job, from reading the photos to the quality report, with stage chips, the current stage's own bar, elapsed time, time left and a Cancel button.
 * **Activity log:** time-stamped and colour-coded (info, warnings, errors, finished steps), with Save and Clear.
 * **Photos tab:** thumbnails of the imported photos with camera, position, altitude and RTK status; double-click to enlarge.
+* **Optimize with GCPs** (Photogrammetry tab): import GCPs after processing and re-adjust camera positions, orientations and lens calibration to them without repeating the matching (the alignment is saved as `alignment.pkl`). Simulated non-RTK flight with a 3 m GNSS timing lag: check points 0.8 cm horizontal, 4.8 cm vertical at 6 cm GSD.
 * **Close / Exit on every ribbon tab**, plus collapse-ribbon and exit buttons in the ribbon's top-right corner.
 
 ## Download (Windows)
