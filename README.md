@@ -85,6 +85,14 @@ machine precision (`test_cut_fill_split_exact`).
 * **Optimize with GCPs** (Photogrammetry tab): import GCPs after processing and re-adjust camera positions, orientations and lens calibration to them without repeating the matching (the alignment is saved as `alignment.pkl`). Simulated non-RTK flight with a 3 m GNSS timing lag: check points 0.8 cm horizontal, 4.8 cm vertical at 6 cm GSD.
 * **Close / Exit on every ribbon tab**, plus collapse-ribbon and exit buttons in the ribbon's top-right corner.
 
+## Map viewer (v1.4.1)
+
+* Large DSMs and orthophotos no longer freeze the window: only the visible part is drawn, at screen resolution (a 63-million-cell DSM pans in about half a second per step instead of 12 s).
+* **Mouse:** wheel zooms at the cursor, left- or middle-drag pans, double-click shows the whole site. Keys: + / - zoom, arrows pan, Home = whole site.
+* **Map only (F10)** hides the panels and ribbon; **Full screen (F11)**. The window opens maximised.
+* **Measure distance** (horizontal and surface distance, height change, bearing) and **Measure area** (m², ha, perimeter) on the View tab.
+* Right-click a layer: zoom to layer, opacity, 10 colour ramps, stretch to the visible area (2-98 %), invert, hillshade on/off. Double-click a layer to zoom to it.
+
 ## Download (Windows)
 
 Go to **[Releases](https://github.com/lnty001/MapsDroneSuite/releases/latest)** and download either:

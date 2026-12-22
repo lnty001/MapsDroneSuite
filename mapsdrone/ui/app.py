@@ -19,7 +19,7 @@ def run():
     app.setWindowIcon(app_icon())
     app.setFont(QFont("Segoe UI", 10))
     w = MainWindow()
-    w.show()
+    w.showMaximized()
     if len(sys.argv) > 1 and sys.argv[1].lower().endswith(".mdsproj"):
         w.open_project(sys.argv[1])
     return app.exec()

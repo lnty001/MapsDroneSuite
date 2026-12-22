@@ -4,7 +4,7 @@ from __future__ import annotations
 import traceback
 
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
@@ -194,7 +194,7 @@ class MapCanvas(QWidget):
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
         from matplotlib.figure import Figure
         self.fig = Figure(facecolor=theme["canvas"], dpi=100)
-        self.ax = self.fig.add_axes([0.09, 0.07, 0.89, 0.91])
+        self.ax = self.fig.add_axes([0.065, 0.05, 0.925, 0.94])
         self.canvas = FigureCanvasQTAgg(self.fig)
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
         v = QVBoxLayout(self)
@@ -208,6 +208,144 @@ class MapCanvas(QWidget):
         self.canvas.setFocusPolicy(Qt.StrongFocus)
         self._dig = None            # active drawing: {"mode", "done", "pts"}
         self._dig_art = []
+        # level-of-detail rasters: only the visible window, at screen resolution, is ever drawn
+        self._rasters = []          # [{"img", "src", "extent", "kind", "cell", ...}]
+        self._overviews = {}        # id(src) -> (src ref, stride, overview array)
+        self._lod_timer = QTimer(self)
+        self._lod_timer.setSingleShot(True)
+        self._lod_timer.setInterval(120)
+        self._lod_timer.timeout.connect(self.update_rasters)
+        self._drag = None
+        self.canvas.mpl_connect("scroll_event", self._scroll)
+        self.canvas.mpl_connect("button_release_event", self._release)
+        self.canvas.mpl_connect("resize_event", lambda ev: self._lod_timer.start())
+        self.zoom_all_callback = None
+
+    # ---- fast raster display --------------------------------------------------------
+    MAX_OVERVIEW = 2048
+
+    def _overview(self, src):
+        """Small copy of a big raster (cached), used for the first paint and for whole-site views."""
+        key = id(src)
+        hit = self._overviews.get(key)
+        if hit is not None and hit[0] is src:
+            return hit[1], hit[2]
+        st = max(1, int(np.ceil(max(src.shape[:2]) / self.MAX_OVERVIEW)))
+        ov = np.ascontiguousarray(src[::st, ::st])
+        if len(self._overviews) > 24:
+            self._overviews.clear()
+        self._overviews[key] = (src, st, ov)
+        return st, ov
+
+    def add_raster(self, src, extent, kind="rgb", cell=None, zorder=0, alpha=1.0, cmap=None, vmin=None, vmax=None, hide_below=None):
+        """Show a raster of any size without freezing the window. kind: 'rgb' (uint8 RGB/RGBA), 'scalar'
+        (elevations or analysis values with a colour map) or 'hillshade' (shaded relief of an elevation grid).
+        Returns the matplotlib image (for a colour bar)."""
+        st, ov = self._overview(src)
+        spec = {"src": src, "extent": tuple(map(float, extent)), "kind": kind, "cell": cell, "hide": hide_below, "win": None}
+        data = self._prepare(spec, ov, st)
+        kw = {}
+        if kind == "scalar":
+            if vmin is None or vmax is None:
+                fin = ov[np.isfinite(ov)]
+                lo, hi = (np.percentile(fin, [0.5, 99.5]) if fin.size else (0, 1))
+                vmin = lo if vmin is None else vmin
+                vmax = hi if vmax is None else vmax
+            kw = dict(cmap=cmap or "terrain", vmin=vmin, vmax=vmax)
+        elif kind == "hillshade":
+            kw = dict(cmap="gray", vmin=0, vmax=1)
+        spec["img"] = self.ax.imshow(data, extent=spec["extent"], zorder=zorder, alpha=alpha, interpolation="nearest",
+                                     resample=False, **kw)
+        self._rasters.append(spec)
+        return spec["img"]
+
+    def _prepare(self, spec, arr, stride):
+        if spec["kind"] == "hillshade":
+            from ..core.surface import Grid, hillshade
+            return hillshade(Grid(arr, 0.0, 0.0, (spec["cell"] or 1.0) * stride))
+        if spec["kind"] == "scalar" and spec["hide"] is not None:
+            return np.where(arr < spec["hide"], np.nan, arr)
+        return arr
+
+    def update_rasters(self):
+        """Re-cut every raster to the current view at about screen resolution."""
+        if not self._rasters:
+            return
+        x0, x1 = sorted(self.ax.get_xlim())
+        y0, y1 = sorted(self.ax.get_ylim())
+        bb = self.ax.get_window_extent()
+        scr_w, scr_h = max(bb.width, 100), max(bb.height, 100)
+        changed = False
+        for sp in self._rasters:
+            src = sp["src"]
+            H, W = src.shape[:2]
+            L, R, B, T = sp["extent"]
+            px, py = (R - L) / W, (T - B) / H
+            # visible window plus a margin, so a short pan shows no empty edge
+            mx, my = (x1 - x0) * 0.25, (y1 - y0) * 0.25
+            c0 = int(np.clip(np.floor((x0 - mx - L) / px), 0, W)); c1 = int(np.clip(np.ceil((x1 + mx - L) / px), 0, W))
+            r0 = int(np.clip(np.floor((T - (y1 + my)) / py), 0, H)); r1 = int(np.clip(np.ceil((T - (y0 - my)) / py), 0, H))
+            if c1 <= c0 or r1 <= r0:
+                continue
+            st = max(1, int(np.floor(min((x1 - x0) / px / scr_w, (y1 - y0) / py / scr_h))))
+            ov_st, ov = self._overview(src)
+            if st >= ov_st and c0 == 0 and r0 == 0 and c1 == W and r1 == H:
+                win = ("ov",)
+            else:
+                c0, r0 = c0 - c0 % st, r0 - r0 % st
+                win = (r0, r1, c0, c1, st)
+            if win == sp["win"]:
+                continue
+            sp["win"] = win
+            if win == ("ov",):
+                arr, s_used, (r0, c0) = ov, ov_st, (0, 0)
+                r1, c1 = H, W
+            else:
+                arr, s_used = src[r0:r1:st, c0:c1:st], st
+            data = self._prepare(sp, arr, s_used)
+            nr, nc = data.shape[:2]
+            sp["img"].set_data(data)
+            sp["img"].set_extent((L + c0 * px, L + (c0 + nc * s_used) * px, T - (r0 + nr * s_used) * py, T - r0 * py))
+            changed = True
+        if changed:
+            self.canvas.draw_idle()
+
+    def _view_changed(self, *_):
+        self._lod_timer.start()
+
+    # ---- mouse: wheel zoom about the cursor, drag to pan, double-click = zoom to extent
+    def _scroll(self, ev):
+        if ev.xdata is None or ev.inaxes is not self.ax:
+            return
+        f = 1 / 1.25 if ev.button == "up" else 1.25
+        x0, x1 = self.ax.get_xlim(); y0, y1 = self.ax.get_ylim()
+        self.ax.set_xlim(ev.xdata - (ev.xdata - x0) * f, ev.xdata + (x1 - ev.xdata) * f)
+        self.ax.set_ylim(ev.ydata - (ev.ydata - y0) * f, ev.ydata + (y1 - ev.ydata) * f)
+        self.canvas.draw_idle()
+
+    def zoom_by(self, f):
+        x0, x1 = self.ax.get_xlim(); y0, y1 = self.ax.get_ylim()
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        self.ax.set_xlim(cx - (cx - x0) * f, cx + (x1 - cx) * f)
+        self.ax.set_ylim(cy - (cy - y0) * f, cy + (y1 - cy) * f)
+        self.canvas.draw_idle()
+
+    def pan_by(self, fx, fy):
+        x0, x1 = self.ax.get_xlim(); y0, y1 = self.ax.get_ylim()
+        dx, dy = (x1 - x0) * fx, (y1 - y0) * fy
+        self.ax.set_xlim(x0 + dx, x1 + dx)
+        self.ax.set_ylim(y0 + dy, y1 + dy)
+        self.canvas.draw_idle()
+
+    def _start_drag(self, ev):
+        inv = self.ax.transData.inverted()
+        self._drag = (ev.x, ev.y, self.ax.get_xlim(), self.ax.get_ylim(), inv)
+        self.canvas.setCursor(Qt.ClosedHandCursor)
+
+    def _release(self, ev):
+        if self._drag is not None:
+            self._drag = None
+            self.canvas.unsetCursor() if self._dig is None else self.canvas.setCursor(Qt.CrossCursor)
 
     def apply_theme(self, t):
         self.theme = t
@@ -219,6 +357,13 @@ class MapCanvas(QWidget):
         self.canvas.draw_idle()
 
     def _move(self, ev):
+        if self._drag is not None:
+            x, y, xl, yl, inv = self._drag
+            (ax0, ay0), (ax1, ay1) = inv.transform([(x, y), (ev.x, ev.y)])
+            self.ax.set_xlim(xl[0] - (ax1 - ax0), xl[1] - (ax1 - ax0))
+            self.ax.set_ylim(yl[0] - (ay1 - ay0), yl[1] - (ay1 - ay0))
+            self.canvas.draw_idle()
+            return
         if ev.inaxes and ev.xdata is not None:
             self.cursor_moved.emit(ev.xdata, ev.ydata)
 
@@ -240,7 +385,17 @@ class MapCanvas(QWidget):
 
     def _press(self, ev):
         d = self._dig
-        if d is None or self.toolbar.mode or ev.xdata is None or ev.inaxes is None:
+        if self.toolbar.mode or ev.inaxes is None:
+            return
+        # middle button always pans; left button pans when not drawing; double-click zooms to the whole site
+        if ev.button == 2 or (d is None and ev.button == 1 and not ev.dblclick):
+            self._start_drag(ev)
+            return
+        if d is None and ev.dblclick and ev.button == 1:
+            if self.zoom_all_callback:
+                self.zoom_all_callback()
+            return
+        if d is None or ev.xdata is None:
             return
         if ev.button == 3 or ev.dblclick:
             self._finish_dig()
@@ -252,6 +407,14 @@ class MapCanvas(QWidget):
         self._finish_dig() if d["mode"] == "point" else self._draw_dig()
 
     def _key(self, ev):
+        nav = {"+": (0.8,), "=": (0.8,), "-": (1.25,), "left": (-0.15, 0), "right": (0.15, 0), "up": (0, 0.15), "down": (0, -0.15)}
+        if ev.key in nav and (self._dig is None or ev.key not in ("backspace",)):
+            a = nav[ev.key]
+            self.zoom_by(*a) if len(a) == 1 else self.pan_by(*a)
+            return
+        if ev.key == "home" and self.zoom_all_callback:
+            self.zoom_all_callback()
+            return
         if self._dig is None:
             return
         if ev.key == "escape":
@@ -297,11 +460,15 @@ class MapCanvas(QWidget):
 
     def clear(self):
         self.ax.clear()
+        self._rasters = []
         self.apply_theme(self.theme)
+        self.ax.callbacks.connect("xlim_changed", self._view_changed)
+        self.ax.callbacks.connect("ylim_changed", self._view_changed)
 
     def finish(self, keep_view=False):
         self.ax.set_aspect("equal", adjustable="datalim")
         self.ax.ticklabel_format(useOffset=False, style="plain")
         self.ax.grid(True, color=self.theme["border"], lw=0.4, ls=":")
         self._draw_dig()
+        self._lod_timer.start()
         self.canvas.draw_idle()

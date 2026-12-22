@@ -115,7 +115,10 @@ class MainWindow(AnalysisTools, QMainWindow):
         self.layers = QTreeWidget()
         self.layers.setHeaderLabels(["Layer", "Type"])
         self.layers.setColumnWidth(0, 170)
-        self.layers.setMinimumWidth(270)
+        self.layers.setMinimumWidth(230)
+        self.layers.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.layers.customContextMenuRequested.connect(self._layer_menu)
+        self.layers.itemDoubleClicked.connect(lambda it, c: self.zoom_to_layer(it.data(0, Qt.UserRole)))
         self.layers.itemChanged.connect(lambda *_: self.redraw())
         self.layers.itemSelectionChanged.connect(self._layer_selected)
         self._dock("Layers", self.layers, Qt.LeftDockWidgetArea)
@@ -141,6 +144,14 @@ class MainWindow(AnalysisTools, QMainWindow):
         sb.addPermanentWidget(self.progress)
         sb.addPermanentWidget(self.gpu_badge)
         self._build_file_menu()
+        self.map.zoom_all_callback = self.zoom_all
+        for keys, fn in (("F11", self.toggle_full_screen), ("F10", self.toggle_map_only)):
+            a = QAction(self)
+            a.setShortcut(QKeySequence(keys))
+            a.setShortcutContext(Qt.ApplicationShortcut)
+            a.triggered.connect(fn)
+            self.addAction(a)
+        self._arrange_docks()
 
     # ================================================================ File menu (backstage)
     def _build_file_menu(self):
@@ -293,7 +304,40 @@ class MainWindow(AnalysisTools, QMainWindow):
         d.setWidget(widget)
         d.setObjectName(title)
         self.addDockWidget(area, d)
+        self.__dict__.setdefault("_docks", []).append(d)
         return d
+
+    def _arrange_docks(self):
+        """Give the map most of the screen: slim side panels, Results and Activity share one short tabbed panel."""
+        docks = {d.objectName(): d for d in getattr(self, "_docks", [])}
+        if "Results" in docks and "Activity" in docks:
+            self.tabifyDockWidget(docks["Results"], docks["Activity"])
+            docks["Activity"].raise_()
+            self.resizeDocks([docks["Activity"]], [170], Qt.Vertical)
+        side = [docks[k] for k in ("Layers", "Properties") if k in docks]
+        if side:
+            self.resizeDocks(side, [250] * len(side), Qt.Horizontal)
+
+    def toggle_full_screen(self):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    def toggle_map_only(self):
+        """Hide or show every panel and the ribbon so the map / 3D view fills the window (F10)."""
+        docks = getattr(self, "_docks", [])
+        hide = any(d.isVisible() for d in docks)
+        if hide:
+            self._hidden_docks = [d for d in docks if d.isVisible()]
+            for d in self._hidden_docks:
+                d.hide()
+            if self.ribbon.maximumHeight() >= 100:
+                self._toggle_ribbon()
+            self.progress_card.hide()
+        else:
+            for d in getattr(self, "_hidden_docks", docks):
+                d.show()
+            if self.ribbon.maximumHeight() < 100:
+                self._toggle_ribbon()
+        self.map.canvas.setFocus()
 
     def _build_ribbon(self):
         R = self.ribbon
@@ -412,7 +456,13 @@ class MainWindow(AnalysisTools, QMainWindow):
         # VIEW
         p = R.page("View")
         g = R.group(p, "Display")
-        g.add("Zoom\nall", "⤢", C["view"], self.zoom_all)
+        g.add("Zoom\nall", "⤢", C["view"], self.zoom_all, "Whole site (Home key or double-click the map)")
+        g.add("Zoom\nin", "+", C["view"], lambda: self.map.zoom_by(0.7), "Or turn the mouse wheel (+ key)")
+        g.add("Zoom\nout", "−", C["view"], lambda: self.map.zoom_by(1 / 0.7), "Or turn the mouse wheel (- key)")
+        g.add("Measure\ndistance", "↔", C["view"], lambda: self.measure("line"), "Click points along a line; double-click to finish. Horizontal and surface distance, height change, bearing")
+        g.add("Measure\narea", "▱", C["view"], lambda: self.measure("polygon"), "Click round an area; double-click to finish. Area (m², ha) and perimeter")
+        g.add("Map\nonly", "⛶", C["view"], self.toggle_map_only, "Hide panels and ribbon so the map fills the window (F10)")
+        g.add("Full\nscreen", "⤧", C["view"], self.toggle_full_screen, "Full screen on/off (F11)")
         g.add("Redraw", "↻", C["view"], self.redraw)
         g = R.group(p, "3D")
         g.add("3D\nview", "◈", C["view"], self.show_3d, "Orbit, pan and zoom point clouds, DSM/DTM and orthophoto-draped models")
@@ -580,7 +630,13 @@ class MainWindow(AnalysisTools, QMainWindow):
         info = {"Name": l.name, "Type": l.kind, "Source": l.source}
         d = l.data
         if hasattr(d, "stats"):
-            info.update({k: v for k, v in d.stats().items() if not isinstance(v, dict)})
+            cache = self.__dict__.setdefault("_stats_cache", {})
+            key = (id(d), getattr(getattr(d, "z", None), "shape", None))
+            if key not in cache:
+                if len(cache) > 32:
+                    cache.clear()
+                cache[key] = d.stats()
+            info.update({k: v for k, v in cache[key].items() if not isinstance(v, dict)})
         if hasattr(d, "meta"):
             info.update({k: v for k, v in d.meta.items() if isinstance(v, (str, int, float))})
         if hasattr(d, "report"):
@@ -625,18 +681,24 @@ class MainWindow(AnalysisTools, QMainWindow):
             if not l.visible:
                 continue
             d = l.data
+            st = getattr(l, "style", None) or {}
             if l.kind == "ortho":
-                ax.imshow(d["rgb"], extent=d["extent"], zorder=0)
+                self.map.add_raster(d["rgb"], d["extent"], "rgb", zorder=0, alpha=st.get("opacity", 1.0))
             elif l.kind == "surface":
                 derived = d.meta.get("cmap") is not None
                 hide = d.meta.get("hide_below")            # e.g. bare ground on a canopy model shows the map beneath
-                im = ax.imshow(d.z if hide is None else np.where(d.z < hide, np.nan, d.z), extent=d.extent, cmap=d.meta.get("cmap", "terrain"),
-                               zorder=2.5 if derived else 1, alpha=0.9,
-                               vmin=d.meta.get("vmin"), vmax=d.meta.get("vmax"))
+                cmap = st.get("cmap") or d.meta.get("cmap") or "terrain"
+                if st.get("invert"):
+                    cmap = cmap[:-2] if cmap.endswith("_r") else cmap + "_r"
+                vmin, vmax = d.meta.get("vmin"), d.meta.get("vmax")
+                if st.get("stretch"):
+                    vmin, vmax = st["stretch"]
+                im = self.map.add_raster(d.z, d.extent, "scalar", d.cell, zorder=2.5 if derived else 1, alpha=st.get("opacity", 0.9),
+                                         cmap=cmap, vmin=vmin, vmax=vmax, hide_below=hide)
                 if derived:
                     top_derived, self._analysis_image = l, im
-                else:
-                    ax.imshow(hillshade(d), extent=d.extent, cmap="gray", alpha=0.3, zorder=2)
+                elif st.get("hillshade", True):
+                    self.map.add_raster(d.z, d.extent, "hillshade", d.cell, zorder=2, alpha=0.3 * st.get("opacity", 0.9) / 0.9)
             elif l.kind in ("cloud", "points"):
                 xyz = self.points_of(l)
                 step = max(1, len(xyz) // 150_000)
@@ -671,6 +733,128 @@ class MainWindow(AnalysisTools, QMainWindow):
             ax.set_xlim(xl)
             ax.set_ylim(yl)
         self.map.canvas.draw_idle()
+
+    # ---- layer menu (right-click a layer): zoom to, opacity, colours, stretch, hillshade
+    RAMPS = ["terrain", "gist_earth", "viridis", "cividis", "magma", "turbo", "Spectral_r", "RdYlGn_r", "coolwarm", "gray"]
+
+    def _layer_extent(self, l):
+        d = l.data
+        if l.kind == "ortho":
+            return d["extent"]
+        if hasattr(d, "extent"):
+            return d.extent
+        try:
+            xyz = None
+            if l.kind in ("cloud", "points"):
+                xyz = self.points_of(l)
+            elif l.kind == "gcps":
+                xyz = np.array([[p.easting, p.northing] for p in d.points])
+            elif l.kind == "contours":
+                xyz = np.vstack([ln.xy[:, :2] for ln in d.lines])
+            elif l.kind == "vector":
+                xyz = np.vstack([np.asarray(xy)[:, :2] for lines in d.values() for xy in lines])
+            if xyz is not None and len(xyz):
+                return (xyz[:, 0].min(), xyz[:, 0].max(), xyz[:, 1].min(), xyz[:, 1].max())
+        except Exception:
+            pass
+        return None
+
+    def zoom_to_layer(self, name):
+        l = self.layer_by_name(name)
+        e = self._layer_extent(l) if l else None
+        if e is None:
+            return
+        pad = max(e[1] - e[0], e[3] - e[2], 1.0) * 0.03
+        self.views.setCurrentIndex(0)
+        self.map.ax.set_xlim(e[0] - pad, e[1] + pad)
+        self.map.ax.set_ylim(e[2] - pad, e[3] + pad)
+        self.map.canvas.draw_idle()
+
+    def _layer_menu(self, pos):
+        it = self.layers.itemAt(pos)
+        l = self.layer_by_name(it.data(0, Qt.UserRole)) if it else None
+        if l is None:
+            return
+        st = l.__dict__.setdefault("style", {})
+        m = QMenu(self)
+        m.addAction("Zoom to layer", lambda: self.zoom_to_layer(l.name))
+        if l.kind in ("ortho", "surface"):
+            om = m.addMenu("Opacity")
+            cur = st.get("opacity", 1.0 if l.kind == "ortho" else 0.9)
+            for pct in (100, 75, 50, 25):
+                a = om.addAction(f"{pct} %", lambda p=pct: self._set_style(l, opacity=p / 100))
+                a.setCheckable(True)
+                a.setChecked(abs(cur - pct / 100) < 0.06)
+        if l.kind == "surface":
+            rm = m.addMenu("Colour ramp")
+            cur = st.get("cmap") or l.data.meta.get("cmap") or "terrain"
+            for r in self.RAMPS:
+                a = rm.addAction(r.replace("_r", " (reversed)"), lambda r=r: self._set_style(l, cmap=r))
+                a.setCheckable(True)
+                a.setChecked(cur == r)
+            m.addAction("Stretch colours to the visible area (2-98 %)", lambda: self._stretch(l))
+            m.addAction("Full colour range", lambda: self._set_style(l, stretch=None))
+            a = m.addAction("Invert colours", lambda: self._set_style(l, invert=not st.get("invert", False)))
+            a.setCheckable(True)
+            a.setChecked(bool(st.get("invert")))
+            if l.data.meta.get("cmap") is None:
+                a = m.addAction("Hillshade", lambda: self._set_style(l, hillshade=not st.get("hillshade", True)))
+                a.setCheckable(True)
+                a.setChecked(st.get("hillshade", True))
+        m.exec(self.layers.viewport().mapToGlobal(pos))
+
+    def _set_style(self, l, **kw):
+        l.__dict__.setdefault("style", {}).update(kw)
+        self.redraw()
+
+    def _stretch(self, l):
+        g = l.data
+        x0, x1 = sorted(self.map.ax.get_xlim())
+        y0, y1 = sorted(self.map.ax.get_ylim())
+        L, R, B, T = g.extent
+        H, W = g.z.shape
+        c0, c1 = int(np.clip((x0 - L) / g.cell, 0, W)), int(np.clip((x1 - L) / g.cell, 0, W))
+        r0, r1 = int(np.clip((T - y1) / g.cell, 0, H)), int(np.clip((T - y0) / g.cell, 0, H))
+        sub = g.z[r0:r1, c0:c1] if (r1 > r0 and c1 > c0) else g.z
+        stp = max(1, int(np.sqrt(sub.size / 1e6)))
+        v = sub[::stp, ::stp]
+        v = v[np.isfinite(v)]
+        if v.size:
+            self._set_style(l, stretch=tuple(np.percentile(v, [2, 98]).tolist()))
+
+    # ---- measure distance and area on the map
+    def measure(self, mode):
+        self.views.setCurrentIndex(0)
+
+        def done(xy):
+            from ..core.terrain import sample_grid
+            seg = np.diff(xy, axis=0)
+            l2 = float(np.hypot(seg[:, 0], seg[:, 1]).sum())
+            dsm = next((l.data for l in reversed(self.project.layers)
+                        if l.kind == "surface" and l.visible and not l.data.meta.get("cmap")), None)
+            msg = []
+            if mode == "polygon":
+                x, y = xy[:, 0], xy[:, 1]
+                a = 0.5 * abs(np.dot(x[:-1], y[1:]) - np.dot(x[1:], y[:-1]))
+                msg += [f"Area {a:,.2f} m²  ({a / 1e4:,.4f} ha)", f"Perimeter {l2:,.2f} m"]
+            else:
+                msg.append(f"Distance {l2:,.3f} m (horizontal)")
+                if dsm is not None:
+                    n = int(np.clip(l2 / max(dsm.cell, 0.05), 2, 20000))
+                    t = np.linspace(0, 1, n)
+                    cum = np.r_[0, np.cumsum(np.hypot(seg[:, 0], seg[:, 1]))] / max(l2, 1e-9)
+                    px, py = np.interp(t, cum, xy[:, 0]), np.interp(t, cum, xy[:, 1])
+                    z = np.asarray(sample_grid(dsm, px, py), float)
+                    ok = np.isfinite(z)
+                    if ok.sum() > 1:
+                        d3 = np.sqrt(np.diff(px[ok]) ** 2 + np.diff(py[ok]) ** 2 + np.diff(z[ok]) ** 2).sum()
+                        msg.append(f"Surface distance {d3:,.3f} m;  height change {z[ok][-1] - z[ok][0]:+.3f} m")
+                if len(xy) == 2:
+                    b = (np.degrees(np.arctan2(seg[0, 0], seg[0, 1])) + 360) % 360
+                    msg.append(f"Grid bearing {int(b):03d}° {int(b * 60 % 60):02d}' {b * 3600 % 60:04.1f}\"")
+            self.log("Measure: " + ";  ".join(msg))
+            QMessageBox.information(self, "Measure", "\n".join(msg))
+        self.map.digitise(mode, done)
 
     def zoom_all(self):
         self.map.ax.autoscale()

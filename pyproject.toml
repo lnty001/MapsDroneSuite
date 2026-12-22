@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mapsdrone-suite"
-version = "1.4.0"
+version = "1.4.1"
 description = "MapsDrone Suite: mine survey software for drone photogrammetry, LiDAR and laser scanners"
 readme = "README.md"
 requires-python = ">=3.10"
